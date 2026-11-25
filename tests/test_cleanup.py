@@ -243,3 +243,46 @@ def test_markdown_tables_lists_logs_and_non_tic_prose_are_preserved(tmp_path: Pa
 
     revert_rule(tmp_path, "prose.drop")
     assert (tmp_path / "README.md").read_text(encoding="utf-8") == readme
+
+
+def test_vendor_python_and_js_are_untouched_by_structural_repairs(tmp_path: Path) -> None:
+    pkg = tmp_path / "sub" / "vendor" / "yt_dlp"
+    (pkg / "utils").mkdir(parents=True)
+    (pkg / "downloader").mkdir(parents=True)
+
+    aes_src = (
+        "def aes_ctr_encrypt(data, key, iv):\n"
+        "    return data\n\n"
+        "def aes_ctr_decrypt(data, key, iv):\n"
+        "    return aes_ctr_encrypt(data, key, iv)\n\n"
+        "def run(d, k, i):\n"
+        "    return aes_ctr_decrypt(d, k, i)\n"
+    )
+    cookies_src = (
+        "def extract_cookies(browser_name):\n"
+        "    if browser_name == 'firefox':\n"
+        "        return 1\n"
+        "    elif browser_name == 'safari':\n"
+        "        return 2\n"
+        "    else:\n"
+        "        raise ValueError(browser_name)\n"
+    )
+    progress_src = "class ProgressCalculator:\n    pass\n"
+    fragment_src = "from ..utils.progress import ProgressCalculator\n\nX = ProgressCalculator\n"
+    js_src = "function handle(req) {\n  return req.body.email;\n}\n"
+
+    (pkg / "aes.py").write_text(aes_src, encoding="utf-8")
+    (pkg / "cookies.py").write_text(cookies_src, encoding="utf-8")
+    (pkg / "utils" / "progress.py").write_text(progress_src, encoding="utf-8")
+    (pkg / "downloader" / "fragment.py").write_text(fragment_src, encoding="utf-8")
+    (pkg / "handler.js").write_text(js_src, encoding="utf-8")
+
+    report = fix_tree(tmp_path, use_host=False)
+
+    assert report.changed == ()
+    assert (pkg / "aes.py").read_text(encoding="utf-8") == aes_src
+    assert (pkg / "cookies.py").read_text(encoding="utf-8") == cookies_src
+    assert (pkg / "utils" / "progress.py").read_text(encoding="utf-8") == progress_src
+    assert not (pkg / "downloader" / "progress.py").exists()
+    assert (pkg / "downloader" / "fragment.py").read_text(encoding="utf-8") == fragment_src
+    assert (pkg / "handler.js").read_text(encoding="utf-8") == js_src

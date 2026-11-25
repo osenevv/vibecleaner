@@ -29,6 +29,7 @@ from vibecleaner.deslop import (
     _comment_body,
     _is_console_debug,
     _is_test_path,
+    _is_vendor_path,
     _python_debug_call,
     _python_try_pointless,
     _script_try_pointless,
@@ -121,20 +122,6 @@ _CODE_SUFFIXES = frozenset(
         ".ts",
         ".tsx",
         ".vue",
-    }
-)
-_VENDOR_PARTS = frozenset(
-    {
-        "vendor",
-        "third_party",
-        "third-party",
-        "thirdparty",
-        "Pods",
-        "Carthage",
-        "bower_components",
-        "jspm_packages",
-        "Godeps",
-        ".bundle",
     }
 )
 _DEBUG_LINE = re.compile(
@@ -531,13 +518,9 @@ def _lost_signal(before: str, after: str) -> bool:
 
 
 def _in_scope(path: str) -> bool:
-    if _is_test_path(path) or _is_vendor(path):
+    if _is_test_path(path) or _is_vendor_path(path):
         return False
     return True
-
-
-def _is_vendor(path: str) -> bool:
-    return any(part in _VENDOR_PARTS for part in PurePosixPath(path).parts)
 
 
 def _clean_text(

@@ -1611,8 +1611,33 @@ def _one_cycle(start: str, members: set[str], graph: dict[str, list[str]]) -> li
     return None
 
 
+_VENDOR_PARTS = frozenset(
+    {
+        "vendor",
+        "third_party",
+        "third-party",
+        "thirdparty",
+        "Pods",
+        "Carthage",
+        "bower_components",
+        "jspm_packages",
+        "Godeps",
+        ".bundle",
+    }
+)
+
+
 def _in_scope(source: SourceFile) -> bool:
-    return source.language in _CODE and not _is_test_path(source.path) and not _is_generated_path(source.path)
+    return (
+        source.language in _CODE
+        and not _is_test_path(source.path)
+        and not _is_generated_path(source.path)
+        and not _is_vendor_path(source.path)
+    )
+
+
+def _is_vendor_path(path: str) -> bool:
+    return any(part in _VENDOR_PARTS for part in PurePosixPath(path).parts)
 
 
 def _is_test_path(path: str) -> bool:

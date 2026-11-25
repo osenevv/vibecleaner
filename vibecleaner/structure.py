@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 
 from vibecleaner.behavior import behavior_holds
 from vibecleaner.collector import collect
-from vibecleaner.deslop import _is_test_path
+from vibecleaner.deslop import _is_test_path, _is_vendor_path
 from vibecleaner.models import Language
 from vibecleaner.repo_health import canonical_module, module_exports, resolve_from_module
 from vibecleaner.risk import RiskTier, classify_file
@@ -120,7 +120,7 @@ def _once(root: Path, skip_rules: frozenset[str]) -> dict[str, tuple[str, tuple[
 def _python(root: Path) -> dict[str, str]:
     found: dict[str, str] = {}
     for source in collect(root).files:
-        if source.language != Language.PYTHON or _is_test_path(source.path):
+        if source.language != Language.PYTHON or _is_test_path(source.path) or _is_vendor_path(source.path):
             continue
         found[source.path] = source.text
     return found
@@ -149,6 +149,8 @@ def _commit(
     if not changed and not delete:
         return {}
     for path in list(changed) + list(delete):
+        if _is_vendor_path(path):
+            return {}
         original = before.get(path, "")
         if classify_file(path, original) is RiskTier.HIGH:
             return {}
@@ -500,7 +502,11 @@ def _script_boundary(root: Path, skip_rules: frozenset[str]) -> dict[str, tuple[
         return {}
     origins: dict[str, tuple[str, tuple[str, ...]]] = {}
     for source in collect(root).files:
-        if source.language not in {Language.JAVASCRIPT, Language.TYPESCRIPT, Language.TSX} or _is_test_path(source.path):
+        if (
+            source.language not in {Language.JAVASCRIPT, Language.TYPESCRIPT, Language.TSX}
+            or _is_test_path(source.path)
+            or _is_vendor_path(source.path)
+        ):
             continue
         text = source.text
         if "missing required field" in text or "safeParse" in text or "zod" in text:
