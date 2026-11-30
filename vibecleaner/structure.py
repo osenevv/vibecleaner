@@ -17,6 +17,7 @@ from vibecleaner.deslop import _is_test_path, _is_vendor_path
 from vibecleaner.models import Language
 from vibecleaner.repo_health import canonical_module, module_exports, resolve_from_module
 from vibecleaner.risk import RiskTier, classify_file
+from vibecleaner.ts_parse import parse_python_ast
 
 _LAYER_DIRS = frozenset({"utils", "helpers", "services", "controllers", "repositories"})
 _RANK = {
@@ -1155,9 +1156,9 @@ def _rewrite_module(text: str, old: str, new: str) -> str:
     return text
 
 
-def _parsed(text: str) -> ast.AST | None:
+def _parsed(text: str, path: str = "<string>") -> ast.AST | None:
     try:
-        return ast.parse(text)
+        return parse_python_ast(text, path)
     except SyntaxError:
         return None
 

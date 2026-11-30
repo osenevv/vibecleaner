@@ -49,6 +49,14 @@ inputs:
     description: Optional minimum test-coverage audit score (0 disables the check, 1..100 enforces `vibecleaner tests`)
     required: false
     default: "0"
+  check-pr-body:
+    description: Audit pull request body for AI wall-of-text prose slop (D6c.pr_prose_slop) on pull_request events
+    required: false
+    default: "false"
+  pr-max-words:
+    description: Word limit for PR description gate when check-pr-body is true
+    required: false
+    default: "400"
 
 outputs:
   exit-code:
@@ -81,7 +89,11 @@ runs:
           echo "pull_request event is missing github.base_ref" >&2
           exit 2
         fi
-        git fetch --no-tags origin "$BASE_REF"
+        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+          git fetch --no-tags --unshallow origin "$BASE_REF" || git fetch --no-tags --deepen=200 origin "$BASE_REF"
+        else
+          git fetch --no-tags origin "$BASE_REF"
+        fi
 
     - name: Run VibeCleaner
       id: scan
@@ -95,6 +107,8 @@ runs:
         INPUT_SARIF: ${{ inputs.sarif }}
         INPUT_GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
         INPUT_MIN_TEST_SCORE: ${{ inputs.min-test-score }}
+        INPUT_CHECK_PR_BODY: ${{ inputs.check-pr-body }}
+        INPUT_PR_MAX_WORDS: ${{ inputs.pr-max-words }}
         EVENT_NAME: ${{ github.event_name }}
         BASE_REF: ${{ github.base_ref }}
       run: |
@@ -118,10 +132,25 @@ runs:
         if [ -n "$diff_base" ]; then
           args+=(--diff "$diff_base")
         fi
+        if [ "$INPUT_CHECK_PR_BODY" = "true" ] && [ "$EVENT_NAME" = "pull_request" ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+          pr_body_file="$(mktemp "${RUNNER_TEMP:-/tmp}/vibecleaner-pr-body.XXXXXX.md")"
+          PR_BODY_FILE="$pr_body_file" python -c 'import json, os, pathlib; d = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")); pathlib.Path(os.environ["PR_BODY_FILE"]).write_text((d.get("pull_request") or {}).get("body") or "", encoding="utf-8")'
+          if [ -s "$pr_body_file" ]; then
+            args+=(--pr-body "$pr_body_file" --pr-max-words "$INPUT_PR_MAX_WORDS")
+          fi
+        fi
+        if [ -n "${INPUT_MIN_TEST_SCORE:-}" ] && ! [[ "$INPUT_MIN_TEST_SCORE" =~ ^[0-9]+$ ]]; then
+          echo "error: min-test-score must be a non-negative integer, got '$INPUT_MIN_TEST_SCORE'" >&2
+          printf 'exit_code=2\n' >> "$GITHUB_OUTPUT"
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            printf '2\n' > "$RUNNER_TEMP/vibecleaner-exit-code"
+          fi
+          exit 0
+        fi
         set +e
         vibecleaner "${args[@]}"
         code=$?
-        if [ "$code" -eq 0 ] && [ "${INPUT_MIN_TEST_SCORE:-0}" -gt 0 ] 2>/dev/null; then
+        if [ "$code" -eq 0 ] && [ "${INPUT_MIN_TEST_SCORE:-0}" -gt 0 ]; then
           test_args=(tests "$INPUT_PATH" --min-score "$INPUT_MIN_TEST_SCORE" --no-report)
           if [ -n "$diff_base" ]; then
             test_args+=(--diff "$diff_base")

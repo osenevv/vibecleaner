@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import base64
 import binascii
-from datetime import date
 import math
 import re
 from collections import Counter
+from dataclasses import replace
+from datetime import date
 from pathlib import PurePosixPath
 
 from tree_sitter import Node
 
-from vibecleaner.collector import _is_test_unit_path
+from vibecleaner.collector import _is_test_unit_path, extract_markdown_fences
 from vibecleaner.models import Finding, Language, ScanContext, SourceFile
 from vibecleaner.deslop import build_cross_refs, detect_deslop, detect_repo_deslop
 from vibecleaner.imports import missing_imports
+from vibecleaner.mcp_safety import detect_mcp_unsafe_tools
 from vibecleaner.mocks import production_mocks
-from vibecleaner.production import production_findings, suppress
+from vibecleaner.production import (
+    detect_sinks,
+    detect_weak_crypto,
+    has_repo_node_integration,
+    production_findings,
+    suppress,
+)
 from vibecleaner.prose import detect_prose_tics
 from vibecleaner.states import detect_state_bugs
 from vibecleaner.ts_parse import attr_leaf as _attr_leaf
@@ -230,21 +238,58 @@ def shannon_entropy(s: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
+def _shift_findings(findings: list[Finding], offset: int) -> list[Finding]:
+    if not offset:
+        return findings
+    shifted: list[Finding] = []
+    for finding in findings:
+        end_line = finding.end_line + offset if finding.end_line is not None else None
+        shifted.append(replace(finding, line=finding.line + offset, end_line=end_line))
+    return shifted
+
+
+def _run_per_file_code_checks(source: SourceFile, *, cross_refs) -> list[Finding]:
+    items: list[Finding] = []
+    items.extend(detect_secrets(source))
+    items.extend(detect_cors(source))
+    items.extend(detect_silent_exceptions(source))
+    items.extend(detect_deprecated_sdk(source))
+    items.extend(detect_passthrough_wrappers(source))
+    items.extend(detect_state_bugs(source))
+    items.extend(detect_deslop(source, cross_refs=cross_refs))
+    items.extend(detect_mcp_unsafe_tools(source))
+    return _shift_findings(items, source.line_offset)
+
+
+def _run_embedded_security_checks(ef: SourceFile, *, repo_node_integration: bool) -> list[Finding]:
+    """Run security, sink, and silent-exception checks (not deslop) on a fenced Markdown code block."""
+    items: list[Finding] = []
+    items.extend(detect_secrets(ef))
+    items.extend(detect_cors(ef))
+    items.extend(detect_silent_exceptions(ef))
+    items.extend(detect_mcp_unsafe_tools(ef))
+    items.extend(detect_sinks([ef], repo_node_integration=repo_node_integration))
+    items.extend(detect_weak_crypto([ef]))
+    return _shift_findings(items, ef.line_offset)
+
+
 def run_deterministic(ctx: ScanContext) -> list[Finding]:
     """Run every Layer 1 rule over ``ctx.files`` and return a stable, deduped list."""
     findings: list[Finding] = []
     cross_refs = build_cross_refs(ctx.files)
     for source in ctx.files:
-        findings.extend(detect_secrets(source))
-        findings.extend(detect_cors(source))
-        findings.extend(detect_silent_exceptions(source))
+        findings.extend(_run_per_file_code_checks(source, cross_refs=cross_refs))
         findings.extend(detect_god_file(source))
-        findings.extend(detect_deprecated_sdk(source))
-        findings.extend(detect_passthrough_wrappers(source))
         findings.extend(detect_prose_tics(source))
-        findings.extend(detect_state_bugs(source))
-        findings.extend(detect_deslop(source, cross_refs=cross_refs))
         findings.extend(detect_expired_ttls(source))
+    embedded = (
+        list(ctx.embedded_files)
+        if ctx.embedded_files is not None
+        else [ef for source in ctx.files for ef in extract_markdown_fences(source)]
+    )
+    repo_node_int = has_repo_node_integration(ctx.files) if embedded else False
+    for ef in embedded:
+        findings.extend(_run_embedded_security_checks(ef, repo_node_integration=repo_node_int))
     # RLS is decided across the whole migration set: a later file may enable it.
     findings.extend(detect_supabase_rls_all(ctx.files))
     findings.extend(detect_repo_deslop(ctx.files))

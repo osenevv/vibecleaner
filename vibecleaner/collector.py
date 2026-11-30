@@ -25,9 +25,11 @@ from vibecleaner.ts_parse import walk_tree as _walk
 
 __all__ = [
     "CollectorError",
+    "GENERATED_ARTIFACT_FILES",
     "changed_lines",
     "collect",
     "extract_auth_context",
+    "extract_markdown_fences",
     "extract_units",
     "walk_repo",
 ]
@@ -53,15 +55,21 @@ _SKIP_DIRS = frozenset(
         "site-packages",
     }
 )
+GENERATED_ARTIFACT_FILES: tuple[str, ...] = (
+    "VIBECLEANER_REPORT.md",
+    "VIBECLEANER_STATES.md",
+    "VIBECLEANER_DESLOP.md",
+    "VIBECLEANER_PREFLIGHT.md",
+    "VIBECLEANER_TESTS.md",
+    "VIBECLEANER_TRIAGE.md",
+    "VIBECLEANER_RUN.md",
+    ".vibecleaner_cache.json",
+    ".vibecleaner_cache.json.lock",
+    "vibecleaner.sarif",
+)
 _SKIPPED_FILES = frozenset(
     {
-        "VIBECLEANER_REPORT.md",
-        "VIBECLEANER_STATES.md",
-        "VIBECLEANER_DESLOP.md",
-        "VIBECLEANER_PREFLIGHT.md",
-        ".vibecleaner_cache.json",
-        ".vibecleaner_cache.json.lock",
-        "vibecleaner.sarif",
+        *GENERATED_ARTIFACT_FILES,
         "package-lock.json",
         "yarn.lock",
         "pnpm-lock.yaml",
@@ -177,7 +185,7 @@ def walk_repo(root: Path) -> list[SourceFile]:
     root = given.resolve()
     base_specs = _ancestor_gitignores(root)
     tracked_env = _tracked_env_files(root)
-    specs_by_dir: dict[Path, list[tuple[Path, pathspec.PathSpec]]] = {root: base_specs}
+    specs_by_dir: dict[Path, list[tuple[Path, pathspec.PathSpec, bool]]] = {root: base_specs}
     found: list[SourceFile] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
@@ -191,8 +199,12 @@ def walk_repo(root: Path) -> list[SourceFile]:
             rel = name if rel_dir == Path(".") else (rel_dir / name).as_posix()
             if _skip_dir(root, sub_path, rel):
                 continue
-            if _is_ignored(specs, sub_path, is_dir=True):
+            if _is_ignored(specs, sub_path, is_dir=True, vc_only=True):
                 continue
+            if _is_ignored(specs, sub_path, is_dir=True):
+                dir_prefix = f"{rel}/"
+                if not tracked_env or not any(env_path.startswith(dir_prefix) for env_path in tracked_env):
+                    continue
             kept_dirs.append(name)
             specs_by_dir[sub_path] = specs
         dirnames[:] = kept_dirs
@@ -251,6 +263,112 @@ def extract_auth_context(files: list[SourceFile]) -> str:
     return _cap_text(mask_secrets("\n".join(lines)), _AUTH_LIMIT, "\n…[truncated]")
 
 
+_MARKDOWN_SUFFIXES = frozenset({".md", ".mdx"})
+_FENCE_LANG_MAP: dict[str, Language] = {
+    "js": Language.JAVASCRIPT,
+    "javascript": Language.JAVASCRIPT,
+    "jsx": Language.TSX,
+    "mjs": Language.JAVASCRIPT,
+    "cjs": Language.JAVASCRIPT,
+    "dataviewjs": Language.JAVASCRIPT,
+    "ts": Language.TYPESCRIPT,
+    "typescript": Language.TYPESCRIPT,
+    "mts": Language.TYPESCRIPT,
+    "cts": Language.TYPESCRIPT,
+    "tsx": Language.TSX,
+    "py": Language.PYTHON,
+    "python": Language.PYTHON,
+    "python3": Language.PYTHON,
+    "sql": Language.SQL,
+    "postgres": Language.SQL,
+    "postgresql": Language.SQL,
+    "sqlite": Language.SQL,
+}
+_FENCE_OPEN_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`~{]*).*$")
+_FENCE_SCRIPT_SINKS = re.compile(
+    r"(?:\.innerHTML\s*=|dangerouslySetInnerHTML|\beval\s*\(|child_process|subprocess\.|\bfetch\s*\()"
+)
+
+
+def _strip_fence_indent(lines: list[str], indent: str) -> list[str]:
+    if not indent:
+        return lines
+    width = len(indent)
+    out: list[str] = []
+    for ln in lines:
+        if ln.startswith(indent):
+            out.append(ln[width:])
+        else:
+            # Strip up to `width` leading spaces/tabs without eating code characters.
+            i = 0
+            while i < width and i < len(ln) and ln[i] in (" ", "\t"):
+                i += 1
+            out.append(ln[i:])
+    return out
+
+
+def extract_markdown_fences(source: SourceFile) -> list[SourceFile]:
+    """Extract fenced code blocks with runnable language tags into virtual ``SourceFile`` slices."""
+    if PurePosixPath(source.path).suffix.lower() not in _MARKDOWN_SUFFIXES:
+        return []
+    blocks: list[SourceFile] = []
+    fence_char: str | None = None
+    fence_len = 0
+    fence_indent = ""
+    fence_lang: Language | None = None
+    fence_start = 0
+    body_lines: list[str] = []
+
+    def _flush() -> None:
+        if fence_lang is not None and any(ln.strip() for ln in body_lines):
+            dedented = _strip_fence_indent(body_lines, fence_indent)
+            blocks.append(
+                SourceFile(
+                    path=source.path,
+                    abs_path=source.abs_path,
+                    language=fence_lang,
+                    text="\n".join(dedented) + "\n",
+                    line_offset=fence_start,
+                )
+            )
+
+    for lineno, line in enumerate(source.text.splitlines(), start=1):
+        if fence_char is None:
+            match = _FENCE_OPEN_RE.match(line)
+            if match is None:
+                continue
+            indent, marker, raw_tag = match.group(1), match.group(2), match.group(3)
+            # Backtick info strings cannot contain backticks in CommonMark.
+            if marker[0] == "`" and "`" in line[match.start(2) + len(marker) :]:
+                continue
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_indent = indent
+            fence_lang = _FENCE_LANG_MAP.get(raw_tag.strip().lower())
+            fence_start = lineno
+            body_lines = []
+        else:
+            stripped = line.strip()
+            if (
+                stripped
+                and len(stripped) >= fence_len
+                and stripped[0] == fence_char
+                and stripped == fence_char * len(stripped)
+            ):
+                _flush()
+                fence_char = None
+                fence_len = 0
+                fence_indent = ""
+                fence_lang = None
+                body_lines = []
+            else:
+                body_lines.append(line)
+    # Per CommonMark, an unclosed fence extends to EOF.
+    if fence_char is not None:
+        _flush()
+    return blocks
+
+
 def extract_units(files: list[SourceFile]) -> list[CodeUnit]:
     """Slice route handlers and I/O functions for Layer 2."""
     units: list[CodeUnit] = []
@@ -261,6 +379,35 @@ def extract_units(files: list[SourceFile]) -> list[CodeUnit]:
             units.extend(_extract_python(source))
         elif source.language in {Language.TYPESCRIPT, Language.TSX, Language.JAVASCRIPT}:
             units.extend(_extract_script(source))
+        elif PurePosixPath(source.path).suffix.lower() in _MARKDOWN_SUFFIXES:
+            for idx, block in enumerate(extract_markdown_fences(source), start=1):
+                if block.language == Language.PYTHON:
+                    extracted = _extract_python(block)
+                elif block.language in {Language.TYPESCRIPT, Language.TSX, Language.JAVASCRIPT}:
+                    extracted = _extract_script(block)
+                else:
+                    extracted = []
+                if extracted:
+                    for unit in extracted:
+                        unit.start_line += block.line_offset
+                        unit.end_line += block.line_offset
+                        unit.line_offset = block.line_offset
+                        units.append(unit)
+                elif block.language in {Language.PYTHON, Language.TYPESCRIPT, Language.TSX, Language.JAVASCRIPT} and (
+                    _mentions_io(block.text) or _FENCE_SCRIPT_SINKS.search(block.text)
+                ):
+                    units.append(
+                        CodeUnit(
+                            file=block.path,
+                            language=block.language,
+                            name=f"fence_{idx}",
+                            kind="module",
+                            start_line=block.line_offset + 1,
+                            end_line=block.line_offset + max(1, block.line_count),
+                            source=_cap_source(block.text, block.language),
+                            line_offset=block.line_offset,
+                        )
+                    )
     return _dedupe_units(units)
 
 
@@ -273,6 +420,7 @@ def collect(root: Path, diff_base: str | None = None) -> ScanContext:
     files = walk_repo(root)
     auth_context = extract_auth_context(files)
     if diff_base is None:
+        embedded = [ef for source in files for ef in extract_markdown_fences(source)]
         return ScanContext(
             root=root,
             files=files,
@@ -280,22 +428,35 @@ def collect(root: Path, diff_base: str | None = None) -> ScanContext:
             auth_context=auth_context,
             diff_base=None,
             changed_files=None,
+            embedded_files=embedded,
         )
     changed = changed_lines(root, diff_base)
     selected = [source for source in files if source.path in changed]
     units: list[CodeUnit] = []
+    embedded: list[SourceFile] = []
     for source in selected:
         touched = changed[source.path]
         for unit in extract_units([source]):
             if touched is None or any(unit.contains_line(line) for line in touched):
                 units.append(unit)
+        for ef in extract_markdown_fences(source):
+            if touched is None:
+                embedded.append(ef)
+            else:
+                start = ef.line_offset
+                end = ef.line_offset + max(1, ef.line_count)
+                if any(start <= line <= end for line in touched):
+                    embedded.append(ef)
+    selected_paths = {s.path for s in selected}
     return ScanContext(
         root=root,
         files=selected,
         units=units,
         auth_context=auth_context,
         diff_base=diff_base,
-        changed_files=sorted(source.path for source in selected),
+        changed_files=sorted(selected_paths),
+        changed_lines={path: lines for path, lines in changed.items() if path in selected_paths},
+        embedded_files=embedded,
     )
 
 
@@ -330,24 +491,42 @@ def _git_toplevel(root: Path) -> Path | None:
     return top
 
 
-def _ancestor_gitignores(root: Path) -> list[tuple[Path, pathspec.PathSpec]]:
+def _ancestor_gitignores(root: Path) -> list[tuple[Path, pathspec.PathSpec, bool]]:
     git_root = _git_toplevel(root)
     if git_root is None or git_root == root:
         return []
-    specs: list[tuple[Path, pathspec.PathSpec]] = []
+    specs: list[tuple[Path, pathspec.PathSpec, bool]] = []
     current = git_root
-    for part in root.relative_to(git_root).parts[:-1]:
-        specs.extend(_ignore_specs(current, (".gitignore",)))
+    rel_parts = root.relative_to(git_root).parts
+    for part in rel_parts[:-1]:
+        specs.extend(_ancestor_dir_specs(current, root))
         current = current / part
-    specs.extend(_ignore_specs(current, (".gitignore",)))
+    specs.extend(_ancestor_dir_specs(current, root))
     return specs
+
+
+def _ancestor_dir_specs(directory: Path, scan_root: Path) -> list[tuple[Path, pathspec.PathSpec, bool]]:
+    found = _ignore_specs(directory, (".gitignore",))
+    for entry in _ignore_specs(directory, (".vibecleanerignore",)):
+        # If the user explicitly targeted a directory inside a .vibecleanerignore'd subtree
+        # (e.g. scanning benchmarks/positive/p01), do not silence that explicit scan target.
+        anc = scan_root
+        target_ignored = False
+        while anc != directory and anc.is_relative_to(directory):
+            if _is_ignored([entry], anc, is_dir=True):
+                target_ignored = True
+                break
+            anc = anc.parent
+        if not target_ignored:
+            found.append(entry)
+    return found
 
 
 def _ignore_specs(
     directory: Path,
     names: tuple[str, ...] = (".gitignore", ".vibecleanerignore"),
-) -> list[tuple[Path, pathspec.PathSpec]]:
-    specs: list[tuple[Path, pathspec.PathSpec]] = []
+) -> list[tuple[Path, pathspec.PathSpec, bool]]:
+    specs: list[tuple[Path, pathspec.PathSpec, bool]] = []
     for name in names:
         path = directory / name
         if not path.is_file():
@@ -359,14 +538,22 @@ def _ignore_specs(
         # pathspec still accepts the gitwildmatch id; it warns that the name moved.
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="GitWildMatchPattern", category=DeprecationWarning)
-            specs.append((directory, pathspec.PathSpec.from_lines("gitwildmatch", lines)))
+            specs.append((directory, pathspec.PathSpec.from_lines("gitwildmatch", lines), name == ".vibecleanerignore"))
     return specs
 
 
-def _is_ignored(specs: list[tuple[Path, pathspec.PathSpec]], target: Path, *, is_dir: bool) -> bool:
+def _is_ignored(
+    specs: list[tuple[Path, pathspec.PathSpec, bool]],
+    target: Path,
+    *,
+    is_dir: bool,
+    vc_only: bool = False,
+) -> bool:
     if not specs:
         return False
-    for base_dir, spec in specs:
+    for base_dir, spec, is_vc in specs:
+        if vc_only and not is_vc:
+            continue
         if not target.is_relative_to(base_dir):
             continue
         rel = target.relative_to(base_dir).as_posix()
@@ -405,7 +592,7 @@ def _consider_file(
     current: Path,
     rel_dir: Path,
     name: str,
-    specs: list[tuple[Path, pathspec.PathSpec]],
+    specs: list[tuple[Path, pathspec.PathSpec, bool]],
     tracked_env: set[str] | None,
 ) -> SourceFile | None:
     if name in _SKIPPED_FILES or name.lower().endswith(".min.js"):
@@ -413,6 +600,8 @@ def _consider_file(
     rel = name if rel_dir == Path(".") else (rel_dir / name).as_posix()
     abs_path = current / name
     language = _language_for(Path(name))
+    if _is_ignored(specs, abs_path, is_dir=False, vc_only=True):
+        return None
     ignored = _is_ignored(specs, abs_path, is_dir=False)
     if language == Language.ENV and tracked_env is not None:
         if rel not in tracked_env and ignored:
@@ -765,12 +954,16 @@ def _cap_text(text: str, limit: int, note: str) -> str:
 
 def _is_test_unit_path(path: str) -> bool:
     parts = PurePosixPath(path).parts
-    if any(part in {"tests", "test", "__tests__"} for part in parts):
+    if any(part.lower() in {"tests", "test", "__tests__", "spec", "e2e"} for part in parts[:-1]):
+        return True
+    if any(part.lower().endswith((".tests", ".test")) for part in parts[:-1]):
         return True
     name = parts[-1] if parts else path
-    if name == "conftest.py" or name.endswith("_test.py"):
+    if name == "conftest.py" or name.endswith("_test.py") or name.endswith("_test.go"):
         return True
     if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.lower().endswith(("tests.cs", "test.cs")):
         return True
     return re.search(r"\.(test|spec)\.(tsx|ts|jsx|js|mjs|cjs)$", name) is not None
 

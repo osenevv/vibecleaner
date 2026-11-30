@@ -21,6 +21,7 @@ from vibecleaner.fix_contract import (
     SandboxUnavailable,
     Verdict,
 )
+from vibecleaner.ts_parse import parse_python_ast
 
 log = logging.getLogger("vibecleaner.run")
 
@@ -167,7 +168,7 @@ def snapshot(tree: Path) -> TamperSnapshot:
             log.warning("skip %s: %s", rel, exc)
             continue
         if _is_test_unit_path(rel):
-            tests.append((rel, text, _python_tests(text) if rel.endswith(".py") else ()))
+            tests.append((rel, text, _python_tests(text, rel) if rel.endswith(".py") else ()))
         elif rel.endswith(".py"):
             signatures.extend(_public_signatures(rel, text))
     return TamperSnapshot(tuple(tests), tuple(signatures))
@@ -214,9 +215,9 @@ def _code_files(root: Path, *, tests_only: bool = False) -> list[Path]:
     return found
 
 
-def _python_tests(text: str) -> tuple[str, ...]:
+def _python_tests(text: str, path: str = "<string>") -> tuple[str, ...]:
     try:
-        tree = ast.parse(text)
+        tree = parse_python_ast(text, path)
     except SyntaxError:
         return ()
     names = [
@@ -229,7 +230,7 @@ def _python_tests(text: str) -> tuple[str, ...]:
 
 def _public_signatures(path: str, text: str) -> list[tuple[str, str]]:
     try:
-        tree = ast.parse(text)
+        tree = parse_python_ast(text, path)
     except SyntaxError:
         return []
     found: list[tuple[str, str]] = []
@@ -256,7 +257,7 @@ def _test_changes(before: TamperSnapshot, tree: Path) -> list[Evidence]:
             log.warning("could not read %s after the fix: %s", rel, exc)
             continue
         if rel.endswith(".py"):
-            current_names = set(_python_tests(current))
+            current_names = set(_python_tests(current, rel))
             missing = [name for name in names if name not in current_names]
             if missing:
                 evidence.append(_tamper(rel, f"Test {missing[0]} was removed from {rel}"))

@@ -344,3 +344,48 @@ def test_generate_missing_tests_handles_class_methods(tmp_path: Path) -> None:
     assert summary.verified_count == 1
     after = audit_test_coverage(tmp_path)
     assert after.tested_symbols == 1
+
+
+def test_mutation_probe_catches_weak_smoke_test_and_passes_boundary_test(tmp_path: Path) -> None:
+    (tmp_path / "pricing.py").write_text(
+        "def apply_discount(price: int, pct: int) -> int:\n"
+        "    if pct < 0 or pct > 100:\n"
+        "        raise ValueError('bad pct')\n"
+        "    if price < 0:\n"
+        "        raise ValueError('bad price')\n"
+        "    return price - (price * pct // 100)\n",
+        encoding="utf-8",
+    )
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    # Smoke-only test: checks return type and one error, misses boundary conditions -> surviving mutants caught!
+    (tests_dir / "test_pricing.py").write_text(
+        "import pytest\n"
+        "from pricing import apply_discount\n\n"
+        "def test_smoke():\n"
+        "    assert isinstance(apply_discount(100, 10), int)\n",
+        encoding="utf-8",
+    )
+    weak_report = audit_test_coverage(tmp_path, run_mutation=True, max_mutants=6)
+    assert any(g.kind is GapKind.SURVIVING_MUTANT for g in weak_report.gaps)
+    assert weak_report.coverage_score < 100
+
+    # Strong boundary-asserting test -> kills mutants, zero surviving mutants!
+    (tests_dir / "test_pricing.py").write_text(
+        "import pytest\n"
+        "from pricing import apply_discount\n\n"
+        "def test_boundaries():\n"
+        "    assert apply_discount(100, 0) == 100\n"
+        "    assert apply_discount(100, 25) == 75\n"
+        "    assert apply_discount(100, 100) == 0\n"
+        "    assert apply_discount(0, 50) == 0\n"
+        "    with pytest.raises(ValueError):\n"
+        "        apply_discount(100, -1)\n"
+        "    with pytest.raises(ValueError):\n"
+        "        apply_discount(100, 101)\n"
+        "    with pytest.raises(ValueError):\n"
+        "        apply_discount(-10, 10)\n",
+        encoding="utf-8",
+    )
+    strong_report = audit_test_coverage(tmp_path, run_mutation=True, max_mutants=6)
+    assert not any(g.kind is GapKind.SURVIVING_MUTANT for g in strong_report.gaps)

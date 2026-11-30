@@ -53,7 +53,9 @@ _MAPPED = (
     "D6a.layering_violation",
     "D6b.hardcoded_mock_stub",
     "D6c.llm_prose",
+    "D6c.pr_prose_slop",
     "D9.expired_ttl",
+    "D9.file_thrash",
 )
 
 
@@ -108,13 +110,14 @@ def test_concerns_cover_lanes_and_score_weights() -> None:
     low = Finding("D9.larp_comment", "a.ts", 2, "for now")
     high = Finding("D6a.deprecated_sdk", "a.py", 3, "old sdk")
     security = Finding("D1.hardcoded_secret", "a.py", 4, "secret")
-    assert slop_score([], 0) == 100
-    assert slop_score([], 4) == 100
-    assert slop_score([medium], 1) == 70
-    assert slop_score([low], 1) == 90
-    assert slop_score([high], 1) == 40
-    assert slop_score([security], 1) == 100
-    assert slop_score([medium, low], 1) == 60
+    assert slop_score([], 0) == 0
+    assert slop_score([], 4) == 0
+    assert slop_score([medium], 1) == 30
+    assert slop_score([low], 1) == 10
+    assert slop_score([high], 1) == 60
+    assert slop_score([security], 1) == 0
+    assert slop_score([medium, low], 1) == 40
+    assert slop_score([high, high], 1) == 100
     assert security.category == Category.SECURITY
     assert medium.severity == Severity.MEDIUM
 

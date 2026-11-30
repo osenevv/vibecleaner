@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 from vibecleaner.collector import collect
 from vibecleaner.fix_contract import ExecResult
 from vibecleaner.models import Language
-from vibecleaner.ts_parse import parse_root
+from vibecleaner.ts_parse import parse_python_ast, parse_root
 from vibecleaner.verify.failures import parse_failures
 from vibecleaner.verify.gates import detect_gates, tool_env
 from vibecleaner.verify.sandbox import HostSandbox
@@ -176,7 +176,7 @@ def verify_static_tree(
     for source in ctx.files:
         if source.language == Language.PYTHON:
             try:
-                tree = ast.parse(source.text, filename=source.path)
+                tree = parse_python_ast(source.text, source.path)
             except SyntaxError as exc:
                 return f"{source.path}:{exc.lineno or 1} SyntaxError: {exc.msg}"
             py_trees[source.path] = tree

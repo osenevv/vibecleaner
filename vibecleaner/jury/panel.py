@@ -60,6 +60,7 @@ async def run_specialist_async(
     changed: Mapping[str, frozenset[int]],
     *,
     semaphore: asyncio.Semaphore | None = None,
+    probe_lock: asyncio.Lock | None = None,
     prompt: str | None = None,
     timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S,
 ) -> CheckResult:
@@ -84,7 +85,7 @@ async def run_specialist_async(
         payload = parse_model_json(raw)
         findings = _findings(payload)
         for offset, finding in enumerate(findings):
-            await _classify_async(ctx, name, finding, index * 100 + offset, evidence, notes)
+            await _classify_async(ctx, name, finding, index * 100 + offset, evidence, notes, probe_lock=probe_lock)
     if evidence:
         return CheckResult(name, Verdict.REVISE, evidence=tuple(evidence), notes=tuple(notes))
     return CheckResult(name, Verdict.PASS, notes=tuple(notes))
@@ -103,6 +104,7 @@ async def run_panel_async(
         return CheckResult("jury", Verdict.PASS)
     prompt = slice_changed(ctx.root, changed) or "No changed functions."
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
+    probe_lock = asyncio.Lock()
     tasks = [
         run_specialist_async(
             ctx,
@@ -110,6 +112,7 @@ async def run_panel_async(
             title,
             changed,
             semaphore=semaphore,
+            probe_lock=probe_lock,
             prompt=prompt,
             timeout_s=timeout_s,
         )
@@ -153,6 +156,8 @@ async def _classify_async(
     index: int,
     evidence: list[Evidence],
     notes: list[Evidence],
+    *,
+    probe_lock: asyncio.Lock | None = None,
 ) -> None:
     problem = str(finding.get("problem") or "a specialist raised a concern")
     probe = finding.get("probe")
@@ -163,8 +168,12 @@ async def _classify_async(
     if not isinstance(probe, str) or not probe.strip():
         notes.append(Evidence(EvidenceKind.JUDGE_NOTE, problem, file=file_text, line=line_no))
         return
-    command, result = await asyncio.to_thread(_run_probe, ctx, node, probe, index)
-    if result.ok or not _real_failure(result.stdout + result.stderr):
+    if probe_lock is not None:
+        async with probe_lock:
+            command, result, suffix = await asyncio.to_thread(_run_probe, ctx, node, probe, index)
+    else:
+        command, result, suffix = await asyncio.to_thread(_run_probe, ctx, node, probe, index)
+    if result.ok or not _real_failure(result.returncode, result.stdout + result.stderr, suffix, timed_out=result.timed_out):
         notes.append(Evidence(EvidenceKind.JUDGE_NOTE, problem, file=file_text, line=line_no))
         return
     output = f"{result.stdout}\n{result.stderr}".strip()
@@ -180,6 +189,16 @@ async def _classify_async(
     )
 
 
+def _probe_python(ctx: FixContext) -> str:
+    if getattr(ctx.sandbox, "name", "") == "docker":
+        return "python"
+    for rel in (".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"):
+        candidate = ctx.root / rel
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
+
+
 def _run_probe(ctx: FixContext, node: str, probe: str, index: int):
     scratch = ctx.root / ".vibecleaner" / "jury"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -190,7 +209,7 @@ def _run_probe(ctx: FixContext, node: str, probe: str, index: int):
     relative = path.relative_to(ctx.root).as_posix()
     if suffix == ".py":
         command = (
-            sys.executable,
+            _probe_python(ctx),
             "-m",
             "pytest",
             "-q",
@@ -205,9 +224,9 @@ def _run_probe(ctx: FixContext, node: str, probe: str, index: int):
     else:
         command = ("npx", "vitest", "run", relative)
     result = ctx.sandbox.run(command, cwd=ctx.root, timeout_s=30)
-    if result.ok:
+    if result.ok or not _real_failure(result.returncode, result.stdout + result.stderr, suffix, timed_out=result.timed_out):
         path.unlink(missing_ok=True)
-    return command, result
+    return command, result, suffix
 
 
 def _body(probe: str, suffix: str) -> str:
@@ -230,7 +249,11 @@ def _findings(payload: object) -> list[dict[str, object]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
-def _real_failure(output: str) -> bool:
+def _real_failure(returncode: int, output: str, suffix: str = ".py", *, timed_out: bool = False) -> bool:
+    if timed_out or returncode in {126, 127}:
+        return False
+    if suffix == ".py" and returncode in {2, 3, 4, 5}:
+        return False
     if "No module named pytest" in output or "No module named vitest" in output:
         return False
     if "not found" in output.lower() and "vitest" in output.lower():

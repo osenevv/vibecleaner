@@ -619,3 +619,48 @@ def test_preflight_detects_string_security_headers_and_vendor_urls(tmp_path: Pat
     assert "mixpanel.com" in checks[34].found
     assert "js.stripe.com" in checks[40].found
     assert "mixpanel.com" in checks[40].found
+
+
+def test_stale_brand_domain_and_email_residue_flagged_in_preflight(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"name": "artcraft", "homepage": "https://artcraft.app"}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Footer.tsx").write_text(
+        'export function Footer() {\n'
+        '  return (\n'
+        '    <footer>\n'
+        '      <a href="mailto:support@storyteller.ai">Contact</a>\n'
+        '      <a href="https://github.com/artcraft/app">GitHub</a>\n'
+        '    </footer>\n'
+        '  );\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    ctx = collect(tmp_path)
+    report = run_preflight(ctx, run_deterministic(ctx))
+    c38 = _by_id(report)[38]
+    assert c38.status == Status.WARNING
+    assert "support@storyteller.ai" in c38.found
+    assert any(loc.startswith("src/Footer.tsx:") for loc in c38.locations)
+
+    # Matching canonical domain + allowed third-party link passes without stale-brand warning.
+    (tmp_path / "src" / "Footer.tsx").write_text(
+        'export function Footer() {\n'
+        '  return (\n'
+        '    <footer>\n'
+        '      <a href="mailto:support@artcraft.app">Contact</a>\n'
+        '      <a href="https://github.com/artcraft/app">GitHub</a>\n'
+        '    </footer>\n'
+        '  );\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "not-found.tsx").write_text(
+        '<meta property="og:title" content="ArtCraft" />\nexport default function NotFound() { return <h1>404</h1>; }\n',
+        encoding="utf-8",
+    )
+    ctx_clean = collect(tmp_path)
+    clean_report = run_preflight(ctx_clean, run_deterministic(ctx_clean))
+    assert _by_id(clean_report)[38].status == Status.OK

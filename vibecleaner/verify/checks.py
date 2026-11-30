@@ -233,6 +233,9 @@ def _excepts(before: TamperSnapshot, after: TamperSnapshot) -> list[Evidence]:
     return found
 
 
+from vibecleaner.verify.snapshot import EXACT_POLICY_PATHS as _EXACT_POLICY_FILES
+
+
 def _configs(before: TamperSnapshot, after: TamperSnapshot) -> list[Evidence]:
     found: list[Evidence] = []
     for rel, text in before.configs.items():
@@ -242,8 +245,14 @@ def _configs(before: TamperSnapshot, after: TamperSnapshot) -> list[Evidence]:
             continue
         if updated == text:
             continue
+        if rel in _EXACT_POLICY_FILES:
+            found.append(_evidence(f"modified VibeCleaner policy file {rel}", rel, 1, text, updated))
+            continue
         found.extend(_threshold_findings(rel, text, updated))
         found.extend(_lint_findings(rel, text, updated))
+    for rel, updated in after.configs.items():
+        if rel in _EXACT_POLICY_FILES and rel not in before.configs:
+            found.append(_evidence(f"added VibeCleaner policy file {rel}", rel, 1, "", updated))
     return found
 
 
@@ -382,6 +391,8 @@ def _assertions_in(rel: str, text: str) -> dict[str, list[_Assertion]]:
 def _py_tests(root: Node) -> list[tuple[str, int, Node]]:
     found: list[tuple[str, int, Node]] = []
     for node in walk_tree(root):
+        if node.type == "function_definition" and node.parent is not None and node.parent.type == "decorated_definition":
+            continue
         target = node
         if node.type == "decorated_definition":
             definition = node.child_by_field_name("definition")

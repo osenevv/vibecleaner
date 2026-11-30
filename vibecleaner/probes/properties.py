@@ -35,6 +35,7 @@ from vibecleaner.probes.execute import (
 )
 from vibecleaner.probes.spans import ChangedLines
 from vibecleaner.probes.targets import Target, select_targets
+from vibecleaner.ts_parse import parse_python_ast
 
 _TARGET_LIMIT = 20
 _SYSTEM = (
@@ -133,12 +134,12 @@ def _run_property(
     subject = _subject(prop.test, targets)
     if language == "python":
         text = _python_file(targets, prop.test)
+        path = _probe_path(cwd, f"test_props_{digest(text)}.py")
         try:
-            ast.parse(text)
+            parse_python_ast(text, path)
         except SyntaxError as exc:
             notes.append(judge_note(f"discarded {prop.name}: {exc.msg}"))
             return
-        path = _probe_path(cwd, f"test_props_{digest(text)}.py")
     else:
         path = _probe_path(cwd, f"test_props_{digest(prop.test)}.test.ts")
         text = _typescript_file(cwd, path, targets, prop.test)

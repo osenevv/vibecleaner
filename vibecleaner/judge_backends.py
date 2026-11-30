@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from vibecleaner.cache import ChunkVerdict
+from vibecleaner.decision_judge import DecisionNetworkError
 from vibecleaner.models import LAYER2_KEY_SUFFIX, LAYER2_RULE_IDS, RULES, CodeUnit
 from vibecleaner.redact import redact_secrets
 
@@ -152,8 +153,9 @@ def _post_json(url: str, body: dict[str, object], headers: dict[str, str], timeo
             return parsed if isinstance(parsed, dict) else {}
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"Decision API HTTP {exc.code} from {url}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Decision API network error for {url}: {exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise DecisionNetworkError(f"Decision API network error for {url}: {reason}") from exc
 
 
 class SystemOneDecisionBackend:

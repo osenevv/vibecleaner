@@ -7,6 +7,8 @@ import subprocess
 import sys
 import textwrap
 
+from vibecleaner.ts_parse import parse_python_ast
+
 __all__ = ["behavior_holds"]
 
 _SIMPLE = {
@@ -26,8 +28,8 @@ def behavior_holds(before: str, after: str) -> bool:
     if before == after:
         return True
     try:
-        old_tree = ast.parse(before)
-        new_tree = ast.parse(after)
+        old_tree = parse_python_ast(before, "before.py")
+        new_tree = parse_python_ast(after, "after.py")
     except SyntaxError:
         return False
     names = _comparable(old_tree, new_tree)

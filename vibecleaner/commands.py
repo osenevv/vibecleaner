@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from vibecleaner.churn import detect_file_thrash
 from vibecleaner.cleanup import FixReport, fix_tree, revert_rule
 from vibecleaner.collector import CollectorError, collect
 from vibecleaner.deslop import CONCERN_BRIEFS, DESLOP_CONCERNS, slop_score
@@ -86,6 +87,7 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     tests.add_argument("path", nargs="?", default=".", help="repository root (default: .)")
     tests.add_argument("--diff", dest="diff_base", default=None, metavar="BASE", help="only audit files changed since BASE")
     tests.add_argument("--run-coverage", action="store_true", help="run pytest under sys.monitoring for real line coverage")
+    tests.add_argument("--mutate", action="store_true", help="run lightweight mutation probes on tested high-risk code")
     tests.add_argument("--generate", action="store_true", help="generate missing test suites and verify them")
     tests.add_argument("--limit", type=int, default=10, metavar="N", help="maximum test files to generate (default: 10)")
     tests.add_argument("--no-verify", action="store_true", help="skip running generated tests in the sandbox")
@@ -211,7 +213,9 @@ def _fix(args: argparse.Namespace) -> int:
         json.dump(
             {
                 "changed": list(report.changed),
+                "auto_fixed": list(report.auto_fixed),
                 "remaining": list(report.remaining),
+                "needs_host": list(report.needs_host),
                 "host": report.host,
                 "workers": report.workers,
                 "held": list(report.held),
@@ -223,18 +227,29 @@ def _fix(args: argparse.Namespace) -> int:
     else:
         print(_fix_text(report))
     if args.sarif:
-        write_rows_sarif(list(report.remaining), args.sarif)
+        try:
+            write_rows_sarif(list(report.remaining), args.sarif)
+        except OSError as exc:
+            return _error(exc)
     return 0 if report.clean else 1
 
 
 def _fix_text(report: FixReport) -> str:
     lines = [f"Changed {len(report.changed)} file(s) on {report.workers} thread(s). Host: {report.host}."]
+    auto_by_path = {entry.split(" (", 1)[0]: entry for entry in report.auto_fixed}
     for path in report.changed:
-        lines.append(f"  {path}")
+        if path in auto_by_path:
+            lines.append(f"  [auto-fixed] {auto_by_path[path]}")
+        else:
+            lines.append(f"  [host-fixed] {path}")
     if report.remaining:
+        needs_host_set = set(report.needs_host)
         lines.append(f"Still residue: {len(report.remaining)}.")
         for item in report.remaining:
-            lines.append(f"  {item}")
+            tag = "[needs-host]" if item in needs_host_set else "[remaining]"
+            lines.append(f"  {tag} {item}")
+        if report.host == "no host" and report.needs_host:
+            lines.append("Left untouched under --no-host: [needs-host] items require semantic code synthesis.")
     else:
         lines.append("No slop residue remains.")
     if report.held:
@@ -252,7 +267,13 @@ def _deslop(args: argparse.Namespace) -> int:
         rules = load_project_rules(ctx.root)
     except (CollectorError, ProjectRulesError) as exc:
         return _error(exc)
-    findings = run_deterministic(ctx) + apply_project_rules(rules, ctx.files)
+    allowed_paths = {sf.path for sf in ctx.files}
+    thrash = detect_file_thrash(ctx.root, allowed_paths=allowed_paths)
+    if thrash:
+        from vibecleaner.production import suppress
+
+        thrash = suppress(ctx.files, thrash)
+    findings = run_deterministic(ctx) + apply_project_rules(rules, ctx.files) + thrash
     slop = [finding for finding in findings if finding.category == Category.SLOP]
     lanes = _lanes(slop, _project_lanes(rules))
     score = slop_score(slop, len(ctx.files))
@@ -411,8 +432,14 @@ def _rule_list(root: Path) -> int:
     if not rules.rules:
         print(f"no project rules in {root / '.vibecleaner' / 'rules.json'}")
         return 0
+    from collections import Counter
+
+    from vibecleaner.collector import walk_repo
+
+    all_hits = apply_project_rules(rules, walk_repo(root))
+    counts = Counter(hit.rule_id for hit in all_hits)
     for rule in rules.rules:
-        hits = len(rule_hits_preview(root, rule))
+        hits = counts.get(PROJECT_RULE_PREFIX + rule.id, 0)
         kind = "pattern" if isinstance(rule, PatternRule) else "import_boundary"
         print(f"P.{rule.id}  {kind}  {rule.severity}  {hits} hit(s)  {rule.message}")
     return 0
@@ -509,7 +536,12 @@ def _tests(args: argparse.Namespace) -> int:
 
     root = Path(args.path).expanduser().resolve()
     try:
-        report = audit_test_coverage(root, diff_base=args.diff_base, run_coverage=args.run_coverage)
+        report = audit_test_coverage(
+            root,
+            diff_base=args.diff_base,
+            run_coverage=args.run_coverage,
+            run_mutation=args.mutate,
+        )
     except (CollectorError, OSError) as exc:
         return _error(exc)
 
@@ -524,7 +556,15 @@ def _tests(args: argparse.Namespace) -> int:
         if generation.tamper_blocked:
             return _error(RuntimeError(f"test generation aborted due to tampering: {generation.tamper_detail}"))
         if generation.created_count > 0:
-            report = audit_test_coverage(root, diff_base=args.diff_base, run_coverage=args.run_coverage)
+            try:
+                report = audit_test_coverage(
+                    root,
+                    diff_base=args.diff_base,
+                    run_coverage=args.run_coverage,
+                    run_mutation=args.mutate,
+                )
+            except (CollectorError, OSError) as exc:
+                return _error(exc)
 
     if args.autofix and report.gaps:
         autofix_code, report = _tests_autofix_loop(root, report, args)
@@ -596,15 +636,29 @@ def _tests_autofix_loop(root: Path, report, args: argparse.Namespace):
             return None, current
         tamper = check_tamper(before, root)
         if tamper.verdict is Verdict.REVISE:
+            from vibecleaner.verify.snapshot import restore_snapshot
+
+            restore_snapshot(before, root)
             details = "; ".join(item.summary for item in tamper.evidence)
             print(f"error: --autofix aborted due to test/config tampering: {details}", file=sys.stderr)
             return 2, current
-        current = audit_test_coverage(root, diff_base=args.diff_base, run_coverage=args.run_coverage)
+        try:
+            current = audit_test_coverage(
+                root,
+                diff_base=args.diff_base,
+                run_coverage=args.run_coverage,
+                run_mutation=args.mutate,
+            )
+        except (CollectorError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2, current
         print(
             f"VIBECLEANER TESTS AUTOFIX round {round_num}: score {before_score} -> {current.coverage_score}",
             file=stream,
         )
-        if not current.gaps or (args.min_score > 0 and current.coverage_score >= args.min_score):
+        has_gate = args.min_score > 0 or args.fail_on != "none"
+        score_ok = args.min_score == 0 or current.coverage_score >= args.min_score
+        if not current.gaps or (has_gate and score_ok and not _gaps_fail_on(current.gaps, args.fail_on)):
             return None, current
     return None, current
 
@@ -632,7 +686,7 @@ def _triage(args: argparse.Namespace) -> int:
     root = Path(args.path).expanduser().resolve()
     try:
         report = run_triage(root, days=args.days)
-    except (CollectorError, OSError) as exc:
+    except (CollectorError, ProjectRulesError, OSError) as exc:
         return _error(exc)
     codeowners_path: Path | None = None
     if args.write_codeowners is not None:

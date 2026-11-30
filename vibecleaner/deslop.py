@@ -64,6 +64,8 @@ DESLOP_CONCERNS: dict[str, str] = {
     "D9.graphql_drift": "ai-slop",
     "D9.registry_missing": "legacy",
     "D9.expired_ttl": "legacy",
+    "D9.file_thrash": "ai-slop",
+    "D6c.pr_prose_slop": "ai-slop",
     "D6a.silent_exception": "defensive-code",
     "D6a.deprecated_sdk": "legacy",
     "D6a.passthrough_wrapper": "dedupe",
@@ -284,25 +286,25 @@ def detect_repo_deslop(files: list[SourceFile]) -> list[Finding]:
 
 
 def slop_score(findings: list[Finding], files_scanned: int) -> int:
-    """Return 0..100, where 100 means the scan has no slop findings.
+    """Return 0..100, where 0 means the scan has no slop findings and 100 is maximum slop.
 
     Only ``Category.SLOP`` findings count. Weights are low=1, medium=3, high=6
-    (critical counts as 6). The penalty is
+    (critical counts as 6). The score is
     ``min(100, round_half_up(100 * total_weight / (files_scanned * 10)))``,
-    so ten weight-points per scanned file scores 0. Zero files scores 100.
+    so ten weight-points per scanned file scores 100. Zero files scores 0.
     """
     if files_scanned <= 0:
-        return 100
+        return 0
     total = 0
     for finding in findings:
         if finding.category.value != "slop":
             continue
         total += _SLOP_WEIGHT.get(finding.severity.value, 1)
     if total <= 0:
-        return 100
+        return 0
     budget = files_scanned * _SLOP_BUDGET_PER_FILE
     penalty = min(100, (total * 100 + budget // 2) // budget)
-    return 100 - penalty
+    return penalty
 
 
 def _weak_types(source: SourceFile, root: Node) -> list[Finding]:

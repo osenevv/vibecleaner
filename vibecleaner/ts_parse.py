@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import threading
+import warnings
+from pathlib import Path
 from typing import Iterator
 
 import tree_sitter_python
@@ -43,6 +46,26 @@ def parse_root(source: SourceFile) -> Node | None:
     if parser is None:
         return None
     return parser.parse(source.text.encode("utf-8")).root_node
+
+
+_WARN_LOCK = threading.Lock()
+
+
+def parse_python_ast_with_warnings(
+    source: str,
+    path: str | Path = "<string>",
+) -> tuple[ast.Module, list[warnings.WarningMessage]]:
+    """Parse Python ``source`` with a real filename while capturing SyntaxWarnings."""
+    with _WARN_LOCK:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", SyntaxWarning)
+            tree = ast.parse(source, filename=str(path))
+    return tree, [w for w in caught if issubclass(w.category, SyntaxWarning)]
+
+
+def parse_python_ast(source: str, path: str | Path = "<string>") -> ast.Module:
+    """Parse Python ``source`` with a real filename without leaking SyntaxWarnings to stderr."""
+    return parse_python_ast_with_warnings(source, path)[0]
 
 
 def node_text(node: Node) -> str:

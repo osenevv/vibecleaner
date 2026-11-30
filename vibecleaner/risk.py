@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from vibecleaner.collector import _is_test_unit_path
@@ -44,9 +45,99 @@ __all__ = [
     "HIGH_CODE_PATTERNS",
     "HIGH_PATH_TOKENS",
     "UI_IO_MARKERS",
+    "DiffChurnStats",
     "classify_file",
+    "compute_diff_churn",
     "route_review",
 ]
+
+
+@dataclass(frozen=True)
+class DiffChurnStats:
+    changed_prod_files: int
+    added_prod_lines: int
+    changed_test_files: int
+
+
+PROD_CODE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".cs",
+        ".go",
+        ".rs",
+        ".java",
+        ".rb",
+        ".sql",
+    }
+)
+_PROD_CODE_SUFFIXES = PROD_CODE_SUFFIXES
+
+
+def _is_prod_code_path(norm: str) -> bool:
+    if _is_test_unit_path(norm):
+        return False
+    pure = PurePosixPath(norm)
+    if _is_text_only(norm) or pure.suffix.lower() not in PROD_CODE_SUFFIXES:
+        return False
+    if any(part.lower() in {"scripts", "script", "tools"} for part in pure.parts[:-1]):
+        return False
+    return True
+
+
+def compute_diff_churn(
+    files: list[SourceFile],
+    changed_files: list[str] | None,
+    changed_lines: dict[str, set[int] | None] | None = None,
+) -> DiffChurnStats | None:
+    """Compute production-file count, added production lines, and test-file count for a diff."""
+    if changed_files is None:
+        return None
+    by_path = {_norm(sf.path): sf for sf in files}
+    norm_changed_lines = (
+        {_norm(path): lines for path, lines in changed_lines.items()}
+        if changed_lines is not None
+        else None
+    )
+    prod_files = 0
+    added_prod_lines = 0
+    test_files = 0
+    seen: set[str] = set()
+    for raw in changed_files:
+        norm = _norm(raw)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        pure = PurePosixPath(norm)
+        if _is_test_unit_path(norm):
+            if pure.suffix.lower() in PROD_CODE_SUFFIXES:
+                test_files += 1
+            continue
+        if not _is_prod_code_path(norm):
+            continue
+        prod_files += 1
+        if norm_changed_lines is not None and norm in norm_changed_lines:
+            touched = norm_changed_lines[norm]
+            if touched is None:
+                sf = by_path.get(norm)
+                added_prod_lines += len(sf.text.splitlines()) if sf is not None else 0
+            else:
+                added_prod_lines += len(touched)
+        elif norm in by_path:
+            added_prod_lines += len(by_path[norm].text.splitlines())
+    return DiffChurnStats(
+        changed_prod_files=prod_files,
+        added_prod_lines=added_prod_lines,
+        changed_test_files=test_files,
+    )
 
 _HUMAN_CAP = 25
 
@@ -211,6 +302,10 @@ def route_review(
     files: list[SourceFile],
     findings: list[Finding],
     changed_files: list[str] | None,
+    *,
+    diff_stats: DiffChurnStats | None = None,
+    min_prod_files: int = 5,
+    min_added_lines: int = 300,
 ) -> ReviewRouting:
     """Pick tier 1–4 for ``changed_files``, or for every file when that is None.
 
@@ -227,9 +322,11 @@ def route_review(
         diff = False
     else:
         considered = []
+        seen_considered: set[str] = set()
         for path in changed_files:
             norm = _norm(path)
-            if norm not in considered:
+            if norm not in seen_considered:
+                seen_considered.add(norm)
                 considered.append(norm)
         diff = True
     file_risk = {
@@ -244,15 +341,25 @@ def route_review(
     medium = any(tier == RiskTier.MEDIUM for tier in file_risk.values())
     critical_in_high = any(file_risk[path] == RiskTier.HIGH for path in critical_paths)
 
+    zero_test_churn = bool(
+        diff
+        and diff_stats is not None
+        and diff_stats.changed_prod_files >= min_prod_files
+        and diff_stats.added_prod_lines >= min_added_lines
+        and diff_stats.changed_test_files == 0
+    )
+
     if critical_in_high:
         tier = 4
-    elif high_paths or critical:
+    elif high_paths or critical or zero_test_churn:
         tier = 3
     elif medium or in_scope:
         tier = 2
     else:
         tier = 1
     pool = _review_pool(high_paths, critical_paths, file_risk) if tier >= 3 else []
+    if zero_test_churn and not pool:
+        pool = [path for path in considered if _is_prod_code_path(path)]
 
     ordered = sorted(pool, key=lambda path: (-file_risk[path].rank, -counts[path], path))
     cap = len(ordered) > _HUMAN_CAP and not diff
@@ -267,6 +374,7 @@ def route_review(
         medium=medium,
         findings=bool(in_scope),
         critical_paths=critical_paths,
+        zero_test_churn=zero_test_churn,
     )
     return ReviewRouting(tier=tier, reason=reason, file_risk=file_risk, human_review=shown)
 
@@ -410,20 +518,25 @@ def _reason(
     medium: bool,
     findings: bool,
     critical_paths: set[str],
+    zero_test_churn: bool = False,
 ) -> str:
     verb = "changed" if diff else "in this scan"
     highs = [path for path in ordered if file_risk[path] == RiskTier.HIGH]
     others = [
         path for path in ordered if path in critical_paths and file_risk[path] != RiskTier.HIGH
     ]
+    churn_note = "high-churn production diff with zero test changes — requires human review."
+    if tier == 3 and zero_test_churn and not highs and not critical_paths:
+        return churn_note
     if tier in {3, 4} and highs and others:
-        return _both_reason(highs, others, verb, extra)
+        base = _both_reason(highs, others, verb, extra)
+        return f"{base} {churn_note}" if zero_test_churn else base
     if tier == 4 and ordered:
-        return _attention(ordered, verb, extra, critical=True)
+        base = _attention(ordered, verb, extra, critical=True)
+        return f"{base} {churn_note}" if zero_test_churn else base
     if tier == 3 and ordered:
-        if highs:
-            return _attention(ordered, verb, extra, critical=False)
-        return _critical_reason(ordered, extra)
+        base = _attention(ordered, verb, extra, critical=False) if highs else _critical_reason(ordered, extra)
+        return f"{base} {churn_note}" if zero_test_churn else base
     if tier == 3:
         return "a critical finding needs a person to review it."
     if tier == 2:

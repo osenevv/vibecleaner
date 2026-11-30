@@ -17,7 +17,7 @@ from vibecleaner.probes.spans import (
     overlaps,
     read_text,
 )
-from vibecleaner.ts_parse import attr_leaf, node_text, parse_root
+from vibecleaner.ts_parse import attr_leaf, node_text, parse_python_ast, parse_root
 
 _ROUTE_LEAVES = frozenset(
     {"get", "post", "put", "patch", "delete", "head", "options", "route", "api_route", "tool"}
@@ -79,7 +79,7 @@ def extract_targets(rel: str, source: str) -> list[Target]:
 
 def _python_targets(rel: str, source: str) -> list[Target]:
     try:
-        tree = ast.parse(source)
+        tree = parse_python_ast(source, rel)
     except SyntaxError:
         return []
     module = _module_name(rel)

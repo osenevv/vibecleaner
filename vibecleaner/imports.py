@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from vibecleaner.deslop import _is_test_path
 from vibecleaner.models import Finding, Language, SourceFile
+from vibecleaner.ts_parse import parse_python_ast
 
 __all__ = ["missing_imports"]
 
@@ -114,7 +115,7 @@ def missing_imports(root: Path, files: list[SourceFile]) -> list[Finding]:
 
 def _python_file(source: SourceFile, declared: set[str], local: set[str]) -> list[Finding]:
     try:
-        tree = ast.parse(source.text)
+        tree = parse_python_ast(source.text, source.path)
     except SyntaxError:
         return []
     parents: dict[ast.AST, ast.AST] = {}

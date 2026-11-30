@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from vibecleaner.probes.spans import as_source_file, language_of
-from vibecleaner.ts_parse import node_text, parse_root, walk_tree
+from vibecleaner.ts_parse import node_text, parse_python_ast, parse_root, walk_tree
 
 OPERATORS = (
     "cmp_flip",
@@ -148,7 +148,7 @@ def select_mutants(candidates: list[Mutant], limit: int) -> list[Mutant]:
 
 def _python_candidates(path: str, source: str, lines: frozenset[int]) -> list[Mutant]:
     try:
-        tree = ast.parse(source)
+        tree = parse_python_ast(source, path)
     except SyntaxError:
         return []
     parents = _parents(tree)

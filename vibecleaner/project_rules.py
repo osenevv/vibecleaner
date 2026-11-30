@@ -51,6 +51,7 @@ __all__ = [
     "DEFAULT_DESLOP_LANE",
     "DESLOP_LANES",
     "BoundaryRule",
+    "DiffEscalationConfig",
     "PatternRule",
     "ProjectRules",
     "ProjectRulesError",
@@ -122,10 +123,18 @@ class BoundaryRule:
     added: str = ""
 
 
+@dataclass(frozen=True)
+class DiffEscalationConfig:
+    min_prod_files: int = 5
+    min_added_lines: int = 300
+
+
 @dataclass
 class ProjectRules:
     rules: list[PatternRule | BoundaryRule]
     path: Path
+    diff_escalation: DiffEscalationConfig = field(default_factory=DiffEscalationConfig)
+    canonical_domains: tuple[str, ...] = ()
 
 
 def load_project_rules(root: Path) -> ProjectRules:
@@ -279,7 +288,34 @@ def _parse_document(path: Path, data: object) -> ProjectRules:
         rule = _parse_rule(path, raw, index, seen)
         seen.add(rule.id)
         parsed.append(rule)
-    return ProjectRules(rules=parsed, path=path)
+    diff_esc = _parse_diff_escalation(path, data.get("diff_escalation"))
+    domains = _parse_canonical_domains(path, data.get("canonical_domains"))
+    return ProjectRules(rules=parsed, path=path, diff_escalation=diff_esc, canonical_domains=domains)
+
+
+def _parse_diff_escalation(path: Path, raw: object) -> DiffEscalationConfig:
+    if raw is None:
+        return DiffEscalationConfig()
+    if not isinstance(raw, dict):
+        raise ProjectRulesError(f"{path}: invalid diff_escalation: expected an object")
+    unknown = sorted(set(raw) - {"min_prod_files", "min_added_lines"})
+    if unknown:
+        raise ProjectRulesError(f"{path}: unknown diff_escalation key(s): {', '.join(unknown)}")
+    min_files = raw.get("min_prod_files", 5)
+    min_lines = raw.get("min_added_lines", 300)
+    if isinstance(min_files, bool) or not isinstance(min_files, int) or min_files < 1:
+        raise ProjectRulesError(f"{path}: invalid diff_escalation.min_prod_files: expected positive integer")
+    if isinstance(min_lines, bool) or not isinstance(min_lines, int) or min_lines < 1:
+        raise ProjectRulesError(f"{path}: invalid diff_escalation.min_added_lines: expected positive integer")
+    return DiffEscalationConfig(min_prod_files=min_files, min_added_lines=min_lines)
+
+
+def _parse_canonical_domains(path: Path, raw: object) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
+        raise ProjectRulesError(f"{path}: invalid canonical_domains: expected a list of non-empty strings")
+    return tuple(item.strip().lower() for item in raw)
 
 
 def _parse_rule(path: Path, raw: object, index: int, seen: set[str]) -> PatternRule | BoundaryRule:

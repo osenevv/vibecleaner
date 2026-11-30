@@ -40,11 +40,7 @@ class HostJudge:
         timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S,
     ) -> str:
         del json_mode
-        scratch = Path(tempfile.mkdtemp(prefix="vibecleaner-judge-"))
-        try:
-            return self._run_in_scratch(scratch, system, prompt, timeout_s=timeout_s)
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+        return self._run_in_scratch(system, prompt, timeout_s=timeout_s)
 
     async def complete_async(
         self,
@@ -55,29 +51,30 @@ class HostJudge:
         timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S,
     ) -> str:
         del json_mode
-        scratch = Path(tempfile.mkdtemp(prefix="vibecleaner-judge-"))
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(self._run_in_scratch, scratch, system, prompt, timeout_s),
+                asyncio.to_thread(self._run_in_scratch, system, prompt, timeout_s),
                 timeout=timeout_s,
             )
         except TimeoutError as exc:
             raise ProviderError(f"host judge {self.name} timed out after {timeout_s:.1f}s") from exc
+
+    def _run_in_scratch(self, system: str, prompt: str, timeout_s: float) -> str:
+        scratch = Path(tempfile.mkdtemp(prefix="vibecleaner-judge-"))
+        try:
+            instructions = (
+                f"{system}\n\n{prompt}\n\n"
+                "Write only the JSON answer to answer.json in this directory."
+            )
+            result = self._host.run_task(scratch, instructions, timeout_s=timeout_s)
+            answer = scratch / "answer.json"
+            if answer.is_file():
+                return answer.read_text(encoding="utf-8")
+            if result.stdout.strip():
+                return result.stdout
+            return ""
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-
-    def _run_in_scratch(self, scratch: Path, system: str, prompt: str, timeout_s: float) -> str:
-        instructions = (
-            f"{system}\n\n{prompt}\n\n"
-            "Write only the JSON answer to answer.json in this directory."
-        )
-        result = self._host.run_task(scratch, instructions, timeout_s=timeout_s)
-        answer = scratch / "answer.json"
-        if answer.is_file():
-            return answer.read_text(encoding="utf-8")
-        if result.stdout.strip():
-            return result.stdout
-        return ""
 
     def yes_probability(self, system: str, prompt: str) -> float | None:
         del system, prompt

@@ -186,8 +186,9 @@ def dependency_hash(root: Path) -> str | None:
 
 def tool_env(sandbox_name: str, root: Path) -> dict[str, str]:
     prefixes: list[str] = []
-    venv_bin = root / ".vibecleaner" / "cache" / f"venv-{sandbox_name}" / "bin"
-    project_venv_bin = root / ".venv" / "bin"
+    bin_dir = "Scripts" if (sandbox_name == "host" and os.name == "nt") else "bin"
+    venv_bin = root / ".vibecleaner" / "cache" / f"venv-{sandbox_name}" / bin_dir
+    project_venv_bin = root / ".venv" / bin_dir
     node_bin = root / "node_modules" / ".bin"
     if venv_bin.is_dir():
         prefixes.append(str(venv_bin))
@@ -197,8 +198,9 @@ def tool_env(sandbox_name: str, root: Path) -> dict[str, str]:
         prefixes.append(str(node_bin))
     if not prefixes:
         return {}
+    sep = os.pathsep if sandbox_name == "host" else ":"
     base = os.environ.get("PATH", "") if sandbox_name == "host" else _CONTAINER_PATH
-    return {"PATH": ":".join([*prefixes, base]) if base else ":".join(prefixes)}
+    return {"PATH": sep.join([*prefixes, base]) if base else sep.join(prefixes)}
 
 
 def _python_gates(root: Path) -> list[Gate]:

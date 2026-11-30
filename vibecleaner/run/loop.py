@@ -156,7 +156,7 @@ def _check(ctx: FixContext, team: Team) -> RunResult:
     runtime = runtime_check(ctx, ctx.root)
     if runtime.verdict is Verdict.REVISE:
         return _attempt_fix(ctx, team, runtime, "The runtime check failed.")
-    flow_gate = _run_flow_gate(ctx.root)
+    flow_gate = _run_flow_gate(ctx.root, ctx.sandbox)
     if flow_gate.verdict is Verdict.REVISE:
         return _attempt_fix(ctx, team, flow_gate, "A critical money-path flow failed.")
     blocked, applied = apply_interface(ctx)
@@ -188,6 +188,7 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
         try:
             add_worktree(ctx.root, worktree, base_sha, branch=branch)
         except GitError:
+            _remove_temp_parent(worktree)
             return _blocked(current_failure, team, summary)
         try:
             ctx.progress(f"Fixing on {branch} (attempt {attempt})")
@@ -211,9 +212,10 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
                 )
             diff_text = capture_diff(worktree)
             diff_hash = hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()
+            wt_sandbox = _sandbox_for_root(ctx.sandbox, worktree)
             wt_ctx = FixContext(
                 root=worktree,
-                sandbox=HostSandbox(worktree) if ctx.sandbox.name == "host" else ctx.sandbox,
+                sandbox=wt_sandbox,
                 team=team,
                 base_ref=ctx.base_ref,
                 spec=ctx.spec,
@@ -221,13 +223,15 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
             )
             re_static = run_static(wt_ctx, ScanLedger())
             re_gates = run_gates(wt_ctx, worktree)
-            re_flows = _run_flow_gate(worktree)
-            if re_static.verdict is Verdict.REVISE or re_gates.verdict is Verdict.REVISE or re_flows.verdict is Verdict.REVISE:
-                still = (
-                    re_static
-                    if re_static.verdict is Verdict.REVISE
-                    else (re_gates if re_gates.verdict is Verdict.REVISE else re_flows)
-                )
+            re_runtime = runtime_check(wt_ctx, worktree)
+            re_flows = _run_flow_gate(worktree, wt_sandbox)
+            failed_checks = [
+                chk
+                for chk in (re_static, re_gates, re_runtime, re_flows)
+                if chk.verdict is Verdict.REVISE
+            ]
+            if failed_checks:
+                still = failed_checks[0]
                 sig = (tuple(item.summary for item in still.evidence), diff_hash)
                 _cleanup_branch(ctx.root, worktree, branch)
                 if sig in seen_states:
@@ -238,12 +242,12 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
                         questions=("Fix the repeated failure below, then run vibecleaner start again.",),
                     )
                 seen_states.add(sig)
-                current_failure = still
+                current_failure = _combine_failures(failure, still)
                 continue
             verdict = run_panel(wt_ctx, changed_lines(worktree, base_sha))
             if verdict.verdict is Verdict.REVISE:
                 _cleanup_branch(ctx.root, worktree, branch)
-                current_failure = verdict
+                current_failure = _combine_failures(failure, verdict)
                 continue
             try:
                 sha = commit_tree(worktree, f"vibecleaner: fix {failure.node} findings")
@@ -251,6 +255,7 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
                 _cleanup_branch(ctx.root, worktree, branch)
                 return _blocked(current_failure, team, summary)
             remove_worktree(ctx.root, worktree)
+            _remove_temp_parent(worktree)
             return RunResult(
                 RunOutcome.FIXED,
                 f"Fixed on {branch} ({sha[:8]}).",
@@ -264,12 +269,42 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
     return _blocked(current_failure, team, summary)
 
 
+def _sandbox_for_root(sandbox, worktree: Path):
+    rebind = getattr(sandbox, "for_root", None)
+    if callable(rebind):
+        return rebind(worktree)
+    if getattr(sandbox, "name", "") == "host":
+        return HostSandbox(worktree)
+    return sandbox
+
+
+def _combine_failures(original: CheckResult, latest: CheckResult) -> CheckResult:
+    if latest.node == original.node:
+        return latest
+    seen: set[str] = set()
+    merged = []
+    for item in (*original.evidence, *latest.evidence):
+        if item.summary not in seen:
+            seen.add(item.summary)
+            merged.append(item)
+    return CheckResult(latest.node, Verdict.REVISE, evidence=tuple(merged))
+
+
+def _remove_temp_parent(worktree: Path) -> None:
+    import shutil
+
+    parent = worktree.parent
+    if parent.name.startswith("vibecleaner-fix-"):
+        shutil.rmtree(parent, ignore_errors=True)
+
+
 def _cleanup_branch(root: Path, worktree: Path, branch: str) -> None:
     remove_worktree(root, worktree)
+    _remove_temp_parent(worktree)
     git(root, "branch", "-D", branch, check=False)
 
 
-def _run_flow_gate(root: Path) -> CheckResult:
+def _run_flow_gate(root: Path, sandbox=None) -> CheckResult:
     try:
         specs = load_flows(root)
     except FlowsError as exc:
@@ -290,7 +325,7 @@ def _run_flow_gate(root: Path) -> CheckResult:
         )
     if not specs:
         return CheckResult("flows", Verdict.PASS)
-    return to_check_result(run_flows(root, specs))
+    return to_check_result(run_flows(root, specs, sandbox=sandbox))
 
 
 def _fix_prompt(failure: CheckResult, spec: str | None) -> str:

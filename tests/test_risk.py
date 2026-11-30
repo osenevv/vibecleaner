@@ -220,3 +220,58 @@ def test_route_review_caps_human_list_on_full_scan() -> None:
     assert mixed.human_review[0].startswith("app/billing/")
     assert "critical finding in lib/util.py" in mixed.reason
     assert "app/billing/" in mixed.reason
+
+
+def test_zero_test_high_churn_diff_escalates_to_tier_3(tmp_path: Path) -> None:
+    from vibecleaner.project_rules import load_project_rules
+    from vibecleaner.risk import DiffChurnStats, compute_diff_churn
+
+    prod_files = [
+        _file(f"src/mod_{i}.py", "\n".join(f"x_{j} = {j}" for j in range(70)) + "\n")
+        for i in range(5)
+    ]
+    changed = [sf.path for sf in prod_files]
+    stats = compute_diff_churn(prod_files, changed)
+    assert stats == DiffChurnStats(changed_prod_files=5, added_prod_lines=350, changed_test_files=0)
+
+    escalated = route_review(prod_files, [], changed, diff_stats=stats)
+    assert escalated.tier == 3
+    assert "high-churn production diff with zero test changes — requires human review." in escalated.reason
+    assert len(escalated.human_review) == 5
+
+    # Touching a non-code doc inside tests/ must NOT count as a test change.
+    doc_in_tests = _file("tests/README.md", "# Test notes\n")
+    doc_stats = compute_diff_churn(prod_files + [doc_in_tests], changed + [doc_in_tests.path])
+    assert doc_stats is not None and doc_stats.changed_test_files == 0
+
+    # Adding a modified test file suppresses zero-test churn escalation.
+    test_file = _file("tests/test_mod_0.py", "def test_ok():\n    assert True\n")
+    with_test_stats = compute_diff_churn(prod_files + [test_file], changed + [test_file.path])
+    not_escalated = route_review(prod_files + [test_file], [], changed + [test_file.path], diff_stats=with_test_stats)
+    assert not_escalated.tier == 2
+
+    # Docs-only and small diffs do not trigger escalation.
+    docs = [_file(f"docs/d{i}.md", "word\n" * 100) for i in range(6)]
+    doc_stats = compute_diff_churn(docs, [d.path for d in docs])
+    assert route_review(docs, [], [d.path for d in docs], diff_stats=doc_stats).tier == 1
+
+    # Thresholds are configurable via .vibecleaner/rules.json.
+    vc = tmp_path / ".vibecleaner"
+    vc.mkdir()
+    (vc / "rules.json").write_text(
+        '{"version": 1, "rules": [], "diff_escalation": {"min_prod_files": 2, "min_added_lines": 20}}',
+        encoding="utf-8",
+    )
+    rules = load_project_rules(tmp_path)
+    assert rules.diff_escalation.min_prod_files == 2
+    assert rules.diff_escalation.min_added_lines == 20
+    small_stats = DiffChurnStats(changed_prod_files=2, added_prod_lines=25, changed_test_files=0)
+    custom = route_review(
+        prod_files[:2],
+        [],
+        changed[:2],
+        diff_stats=small_stats,
+        min_prod_files=rules.diff_escalation.min_prod_files,
+        min_added_lines=rules.diff_escalation.min_added_lines,
+    )
+    assert custom.tier == 3

@@ -37,6 +37,7 @@ from vibecleaner.preflight.signals import (
     _service,
     _vendors,
 )
+from vibecleaner.preflight.brand import find_stale_brand_residue
 from vibecleaner.preflight.code_text import is_prose_path
 from vibecleaner.preflight.view import RepoView, _is_comment, _is_test_path
 
@@ -220,7 +221,8 @@ def check_37(view: RepoView) -> CheckResult:
 
 
 def check_38(view: RepoView) -> CheckResult:
-    if not _has_ui(view) and not _has_pages(view):
+    stale_brand = find_stale_brand_residue(view)
+    if not _has_ui(view) and not _has_pages(view) and not stale_brand:
         return _make(
             38,
             Status.NOT_APPLICABLE,
@@ -243,15 +245,25 @@ def check_38(view: RepoView) -> CheckResult:
             if _NOINDEX.search(line):
                 noindex.append(f"{source.path}:{number}")
     if noindex:
+        brand_note = ""
+        brand_fix = ""
+        locs = _uniq(noindex + [loc for loc, _detail in stale_brand[:4]])
+        if stale_brand:
+            details = "; ".join(f"{loc} {detail}" for loc, detail in stale_brand[:3])
+            brand_note = f" Also found {len(stale_brand)} stale brand/contact domain reference(s): {details}."
+            brand_fix = " Also replace the stale brand/contact domain references with the canonical product domain."
         return _make(
             38,
             Status.PROBLEM,
-            "Production config marks the site noindex or robots.txt disallows the whole site.",
-            _evidence(_uniq(noindex), "not run"),
+            "Production config marks the site noindex or robots.txt disallows the whole site." + brand_note,
+            _evidence(locs, "not run"),
             "Search engines will not list the site, so new visitors cannot find it.",
-            "Remove the production noindex and the blanket Disallow if you want to be listed. Success: a public URL returns 200, the robots response allows it, and a shared link shows the intended title and image.",
-            _uniq(noindex),
+            "Remove the production noindex and the blanket Disallow if you want to be listed."
+            + brand_fix
+            + " Success: a public URL returns 200, the robots response allows it, and a shared link shows the intended title and image.",
+            locs,
         )
+    has_web = _has_ui(view) or _has_pages(view)
     missing_page = [
         f"{source.path}:1"
         for source in view.files
@@ -260,6 +272,25 @@ def check_38(view: RepoView) -> CheckResult:
     handler = view.search(_NOT_FOUND, skip_tests=True, limit=2)
     og = view.search(_OG, skip_tests=True, limit=3)
     found_404 = missing_page or handler
+    if stale_brand:
+        brand_locs = [loc for loc, _detail in stale_brand[:8]]
+        locs = _uniq(brand_locs + (found_404 + og if has_web else []))
+        details = "; ".join(f"{loc} {detail}" for loc, detail in stale_brand[:4])
+        extra = ""
+        if has_web:
+            if not found_404:
+                extra += " No not-found.tsx, pages/404, or 404 handler was found."
+            if not og:
+                extra += " No Open Graph or metadata title was found."
+        return _make(
+            38,
+            Status.WARNING,
+            f"Found {len(stale_brand)} stale brand/contact domain reference(s): {details}.{extra}",
+            _evidence(locs, "reason: mismatched or placeholder brand domain/email"),
+            "Visitors clicking footer links or support emails will reach an old project, dead inbox, or placeholder domain.",
+            "Replace every stale contact email and brand URL with the product's canonical domain (set in package.json homepage, pyproject.toml, or .vibecleaner/rules.json).",
+            locs,
+        )
     if found_404 and og:
         locs = _uniq(found_404 + og)
         return _make(

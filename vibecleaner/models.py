@@ -182,7 +182,7 @@ RULES: dict[str, RuleSpec] = {
         ),
         RuleSpec(
             "D5.unsafe_sink", "D5", "Unsafe deserialization or injection sink", Category.SECURITY, Severity.HIGH, 1,
-            "Use a safe loader, a parameterised query, and a shell argument list. Do not render raw HTML from data.",
+            "Use a safe loader, a parameterised query, and a shell argument list. Sanitize HTML with DOMPurify.sanitize(...) or use textContent.",
         ),
         RuleSpec(
             "D9.slopsquat", "D9", "Dependency name is one edit from a popular package", Category.SLOP, Severity.HIGH, 1,
@@ -247,6 +247,18 @@ RULES: dict[str, RuleSpec] = {
         RuleSpec(
             "D9.expired_ttl", "D9", "Expired temporary shim (vibecleaner-ttl)", Category.SLOP, Severity.HIGH, 1,
             "Remove the expired temporary shim or promote it to permanent, tested architecture and delete the TTL marker.",
+        ),
+        RuleSpec(
+            "D9.file_thrash", "D9", "High-churn file thrashing without test convergence", Category.SLOP, Severity.MEDIUM, 1,
+            "Stop patching the same file repeatedly without tests: write characterization tests first and redesign the seam.",
+        ),
+        RuleSpec(
+            "D5.mcp_unbounded_mutation", "D5", "MCP tool performs unbounded mutation without human approval or allowlist", Category.SECURITY, Severity.HIGH, 1,
+            "Guard mutating or destructive MCP tools with explicit human approval/confirmation, a strict allowlist/enum, or dry-run enforcement.",
+        ),
+        RuleSpec(
+            "D6c.pr_prose_slop", "D6c", "Unreadable AI-generated wall-of-text PR description", Category.SLOP, Severity.MEDIUM, 1,
+            "Replace the auto-generated wall of text with a concise human summary explaining why the change exists, key risks, and how it was verified.",
         ),
         RuleSpec(
             "D3.missing_auth", "D3", "Missing authentication on mutating route", Category.SECURITY, Severity.CRITICAL, 2,
@@ -372,6 +384,7 @@ class SourceFile:
     abs_path: Path
     language: Language
     text: str
+    line_offset: int = 0  # non-zero when extracted from a fenced block in a doc file
 
     @property
     def line_count(self) -> int:
@@ -392,6 +405,7 @@ class CodeUnit:
     http_method: str | None = None
     route_path: str | None = None
     label: str = ""  # "MOD_01".. assigned per Layer 2 chunk
+    line_offset: int = 0  # non-zero when sliced from a Markdown code fence
 
     @property
     def unit_id(self) -> str:
@@ -412,6 +426,8 @@ class ScanContext:
     auth_context: str  # GLOBAL_AUTH_CONTEXT text (~500 tokens max)
     diff_base: str | None = None
     changed_files: list[str] | None = None  # None means full scan
+    changed_lines: dict[str, set[int] | None] | None = None
+    embedded_files: list[SourceFile] | None = None
 
 
 @dataclass
@@ -458,6 +474,7 @@ class JudgeStats:
     requests: int = 0
     input_tokens: int = 0
     errors: list[str] = field(default_factory=list)
+    fallback_reason: str | None = None
 
 
 class RiskTier(str, Enum):

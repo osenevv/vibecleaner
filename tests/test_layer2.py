@@ -663,16 +663,19 @@ def test_select_backend(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_compute_scores_scale_layer2_and_clamp() -> None:
+    assert compute_scores([]) == (100, 0)
     critical = Finding("D1.hardcoded_secret", "a.py", 1, "secret")
     security, slop = compute_scores([critical])
-    assert (security, slop) == (75, 100)
+    assert (security, slop) == (75, 0)
     slop_high = Finding("D6a.deprecated_sdk", "a.py", 2, "old")
-    assert compute_scores([slop_high]) == (100, 85)
+    assert compute_scores([slop_high]) == (100, 15)
     layer2 = Finding("D7a.n_plus_one_loop", "a.py", 3, "loop", probability=0.5)
-    assert compute_scores([layer2]) == (100, 96)
+    assert compute_scores([layer2]) == (100, 4)
     assert layer2.category == Category.SLOP
     many = [Finding("D1.hardcoded_secret", "a.py", i, "secret") for i in range(1, 6)]
-    assert compute_scores(many) == (0, 100)
+    assert compute_scores(many) == (0, 0)
+    many_slop = [Finding("D6a.deprecated_sdk", "a.py", i, "old") for i in range(1, 9)]
+    assert compute_scores(many_slop) == (100, 100)
 
 
 def _scan_result(findings: list[Finding], **judge_overrides: object) -> ScanResult:

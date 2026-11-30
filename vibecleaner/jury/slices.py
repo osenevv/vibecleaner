@@ -6,6 +6,8 @@ import ast
 from collections.abc import Mapping
 from pathlib import Path
 
+from vibecleaner.ts_parse import parse_python_ast
+
 _SKIP = frozenset({".git", ".vibecleaner", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"})
 
 
@@ -28,7 +30,7 @@ def slice_changed(root: Path, changed: Mapping[str, frozenset[int]]) -> str:
         source = _read(root / path)
         if source is None:
             continue
-        for name, start, end, body in _python_functions(source):
+        for name, start, end, body in _python_functions(source, path):
             if not lines or any(start <= line <= end for line in lines):
                 blocks.append(f"# {path}:{start} {name}\n{body}")
         blocks.append(_callers(root, path))
@@ -46,9 +48,9 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _python_functions(source: str) -> list[tuple[str, int, int, str]]:
+def _python_functions(source: str, path: str = "<string>") -> list[tuple[str, int, int, str]]:
     try:
-        tree = ast.parse(source)
+        tree = parse_python_ast(source, path)
     except SyntaxError:
         return []
     rows = source.splitlines()

@@ -40,7 +40,7 @@ Layer 2  Decision judge (one yes/no question per defect, zero output tokens)
         |  findings at probability >= 0.75
         v
 Layer 3  Terminal (plain-English summary + Fix Prompt), VIBECLEANER_REPORT.md, SARIF 2.1.0, JSON
-         Security and Anti-Slop scores (0-100), review tier 1-4, optional --fix diffs
+         Security (100 = clean) and Slop (0 = clean) scores (0-100), review tier 1-4, optional --fix diffs
          fix / start: deterministic cleanup, worktree repairs, tamper guard, runtime & browser probes
 ```
 
@@ -62,7 +62,7 @@ vibecleaner start .                         # check static scan, project tests, 
 vibecleaner deslop .                        # group slop into 8 cleanup lanes (VIBECLEANER_DESLOP.md)
 vibecleaner preflight .                     # 42 read-only launch checks (VIBECLEANER_PREFLIGHT.md)
 vibecleaner states .                        # state machines and stuck transitions (VIBECLEANER_STATES.md)
-vibecleaner tests . --run-coverage          # audit test coverage & quality (VIBECLEANER_TESTS.md)
+vibecleaner tests . --run-coverage --mutate # audit test coverage, quality & high-risk mutants (VIBECLEANER_TESTS.md)
 vibecleaner tests . --generate --min-score 80  # generate & verify missing test suites on any app
 vibecleaner triage . --write-codeowners @team  # Keep/Fix/Rebuild triage + high-risk CODEOWNERS
 vibecleaner flows .                         # run money-path specs (.vibecleaner/flows.json)
@@ -84,6 +84,7 @@ Key `scan` flags:
 | `--report PATH` / `--no-report` | `<root>/VIBECLEANER_REPORT.md` | markdown report path |
 | `--no-cache` | off | bypass `.vibecleaner_cache.json` |
 | `--autofix` / `--agent CMD` / `--max-fix-rounds N` | off / auto / `1` | invoke an agent CLI (`claude`, `codex`, `gemini`, `agy`, or custom command) and re-scan |
+| `--pr-body PATH` / `--pr-max-words N` | off / `400` | audit a pull request description for AI wall-of-text prose slop (`D6c.pr_prose_slop`; fails unless `--fail-on none`) |
 
 Exit codes: `0` pass, `1` finding at or above `--fail-on` (or a preflight blocker), `2` usage, collector, API, or rules-file error. VibeCleaner fails closed: a missing path, unknown base ref, failed Layer 2 request, or broken `.vibecleaner/rules.json` exits `2`, never `0`.
 
@@ -95,13 +96,13 @@ Exit codes: `0` pass, `1` finding at or above `--fail-on` (or a preflight blocke
 | --- | --- | --- |
 | D1 | 1 | Committed `.env*` files, `NEXT_PUBLIC_*` private keys, known key formats, and high-entropy literals (Shannon > 4.3) bound to secret-like names. VibeCleaner redacts secret values in all output and model payloads. |
 | D2 | 1 | `CREATE TABLE` in Supabase migrations without `ENABLE ROW LEVEL SECURITY` or without `CREATE POLICY` (checked across all migrations); wildcard CORS combined with credentials. |
+| D5 | 1 / 2 | Layer 1 flags MCP tool handlers (`@mcp.tool`, `server.tool`, `CallToolRequestSchema`) executing destructive SQL, shell, filesystem, or mutating HTTP sinks without confirmation, dry-run, or allowlist bounds (`D5.mcp_unbounded_mutation`). Layer 2 catches prompt injection and unvalidated agent tool execution. |
 | D6a | 1 | Silent exception handlers (`except Exception: pass`, bare `except:`, empty `catch {}`); god files (> 500 LOC mixing SQL, HTTP, and business logic); deprecated SDK calls (`openai.ChatCompletion.create`, Pydantic v1 `@validator`/`.dict()`, `new OpenAIApi`); `*args, **kwargs` pass-through wrappers. |
-| D6c | 1 | AI prose slop in `.md`, `.mdx`, `.rst`, and `.html` docs: chatbot residue, cutoff disclaimers, buzzwords, significance puffery, emphasis crutches, temporal clichés, weasel attribution, and meta-commentary. Low severity; skips changelogs and ordinary technical writing. |
+| D6c | 1 | AI prose slop in `.md`, `.mdx`, `.rst`, and `.html` docs and PR descriptions (`--pr-body`): chatbot residue, cutoff disclaimers, buzzwords, significance puffery, emphasis crutches, temporal clichés, weasel attribution, meta-commentary, and wall-of-text PR dumps. |
 | D8 | 1 | Stuck state transitions: unbounded `while True` / `while (true)` retries whose try block never exits, bounded retries that fall through after failure, and `acquire`/`lock` calls missing `with`/`using`/`finally` release on the same receiver. |
-| D9 | 1 | Deslop and production gaps: weak types (`any`, `as any`, `as unknown as`, bare `# type: ignore`, whole-annotation `Any`), debug leftovers (`debugger`, `breakpoint()`, `console.log` outside tests/scripts), AI comment slop, `_old`/`_legacy`/`_v1` copies, rethrow-only catches, unused privates, duplicate function bodies, circular imports, undeclared manifest imports, production mocks, tautology/network tests, and opt-in registry/OSV checks (`VIBECLEANER_ONLINE_CHECKS=1`). |
+| D9 | 1 | Deslop and production gaps: weak types (`any`, `as any`, `as unknown as`, bare `# type: ignore`, whole-annotation `Any`), debug leftovers (`debugger`, `breakpoint()`, `console.log` outside tests/scripts), AI comment slop, `_old`/`_legacy`/`_v1` copies, rethrow-only catches, unused privates, duplicate function bodies, circular imports, undeclared manifest imports, production mocks, tautology/network tests, git file-thrash without test convergence (`D9.file_thrash`, run in `deslop` and `triage`), expired TTL shims (`D9.expired_ttl`), and opt-in registry/OSV checks (`VIBECLEANER_ONLINE_CHECKS=1`). |
 | D3 | 2 | Unauthenticated write or paid API endpoints, accounting for middleware matchers and router-level dependencies. |
 | D4 | 2 | Handlers trusting client-supplied `user_id`, `org_id`, `role`, `is_admin`, `price`, or `amount`. |
-| D5 | 2 | User input concatenated into LLM system instructions, or untrusted input reaching shell, SQL, file-write, or webhook tools without validation. |
 | D6b | 2 | Production paths returning hardcoded mock data or TODO stubs. |
 | D7a | 2 | Database or HTTP calls inside loops, or unbounded selects missing `LIMIT`/pagination. |
 | D7b | 2 | Raw unvalidated `dict`/`any`/`req.body` payloads instead of Pydantic or Zod at the boundary. |
@@ -165,7 +166,7 @@ Full terminal scans print `review tier N: reason` (and JSON exposes `review.tier
 | --- | --- | --- |
 | 1 | Only low-risk files, static checks clean | Auto-approve |
 | 2 | Medium-risk files (API, data, jobs) or low-risk findings | Automated review and tests |
-| 3 | Any high-risk file (auth, billing, crypto, migrations), or a critical finding in a non-high-risk file | Human review of listed files |
+| 3 | Any high-risk file (auth, billing, crypto, migrations), a critical finding in a non-high-risk file, or a high-churn production diff with zero test changes (`diff_escalation` in `.vibecleaner/rules.json`) | Human review of listed files |
 | 4 | Critical finding in a high-risk file | Security review required |
 
 ## GitHub Action
@@ -187,7 +188,7 @@ jobs:
           fail-on: high
 ```
 
-Scans `--diff origin/<base_ref>`, writes the job summary, uploads SARIF, and fails closed on findings or errors. See `action.yml`, `.github/workflows/vibecleaner-example.yml`, and `.github/workflows/vibecleaner-weekly.yml`.
+Scans `--diff origin/<base_ref>`, writes the job summary, uploads SARIF, optionally audits PR descriptions (`check-pr-body`, `pr-max-words`), and fails closed on findings or errors. See `action.yml`, `.github/workflows/vibecleaner-example.yml`, and `.github/workflows/vibecleaner-weekly.yml`.
 
 ## Antigravity plugin
 

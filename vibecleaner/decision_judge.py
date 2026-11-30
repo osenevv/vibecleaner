@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import re
+import socket
+import ssl
+import urllib.error
 from collections.abc import Mapping
 from typing import Literal, Protocol, TypedDict
 
@@ -46,6 +50,10 @@ class DecisionAPIError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+
+
+class DecisionNetworkError(DecisionAPIError):
+    """Transport, DNS, or connection error while reaching a Layer-2 Decision API."""
 
 
 class _NoulCriteria(TypedDict):
@@ -323,6 +331,52 @@ def _is_timeout(exc: BaseException) -> bool:
     return "timeout" in type(exc).__name__.lower()
 
 
+_NETWORK_ERROR_RE = re.compile(
+    r"(?:network error|nodename nor servname|name or service not known|temporary failure in name resolution|"
+    r"connection refused|connection reset|network is unreachable|timed out)",
+    re.IGNORECASE,
+)
+
+
+_NETWORK_ERRNOS = frozenset(
+    code
+    for name in (
+        "ENETUNREACH",
+        "EHOSTUNREACH",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "ECONNABORTED",
+        "ETIMEDOUT",
+        "ENETDOWN",
+        "EHOSTDOWN",
+        "EPIPE",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, DecisionNetworkError):
+            return True
+        if isinstance(cur, urllib.error.HTTPError):
+            return False
+        if isinstance(cur, (urllib.error.URLError, TimeoutError, ConnectionError, socket.gaierror, ssl.SSLError)):
+            return True
+        if isinstance(cur, OSError) and getattr(cur, "errno", None) in _NETWORK_ERRNOS:
+            return True
+        name = type(cur).__name__.lower()
+        if any(tok in name for tok in ("connecterror", "networkerror", "timeout", "apiconnection")):
+            return True
+        if _NETWORK_ERROR_RE.search(str(cur)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _is_retryable(exc: BaseException) -> bool:
     if _is_timeout(exc):
         return True
@@ -337,7 +391,8 @@ def _to_api_error(exc: BaseException, attempts: int) -> DecisionAPIError:
     prefix = f"Decisions API failed after {attempts} attempts" if attempts > 1 else "Decisions API error"
     if status is not None:
         prefix = f"{prefix} (HTTP {status})"
-    return DecisionAPIError(f"{prefix}: {exc}", status_code=status, code=_error_code(exc))
+    cls = DecisionNetworkError if (status is None and _is_network_error(exc)) else DecisionAPIError
+    return cls(f"{prefix}: {exc}", status_code=status, code=_error_code(exc))
 
 
 def _verdict_from_response(result: object, units: list[CodeUnit], model_input: str) -> ChunkVerdict:
@@ -462,6 +517,7 @@ async def judge_async(
     threshold: float = DEFAULT_THRESHOLD,
     skip_unit_ids: set[str] | frozenset[str] = frozenset(),
     concurrency: int = 4,
+    allow_offline_fallback: bool = False,
 ) -> tuple[list[Finding], JudgeStats]:
     """Judge ``ctx.units``, serving cached scores and continuing after a failed chunk."""
     threshold = require_threshold(threshold)
@@ -495,43 +551,93 @@ async def judge_async(
 
     chunks = chunk_units(pending, ctx.auth_context) if pending else []
     semaphore = asyncio.Semaphore(max(1, concurrency))
+    fallback_notice = "Layer 2 API unreachable; falling back to offline heuristics"
 
-    async def run_chunk(chunk: list[CodeUnit]) -> tuple[list[CodeUnit], ChunkVerdict | None, str | None]:
+    async def run_chunk(
+        active_backend: DecisionBackend, chunk: list[CodeUnit]
+    ) -> tuple[list[CodeUnit], ChunkVerdict | None, str | None, bool]:
         async with semaphore:
             try:
-                verdict = await backend.judge_chunk(ctx.auth_context, chunk)
+                verdict = await active_backend.judge_chunk(ctx.auth_context, chunk)
             except Exception as exc:
                 ids = ", ".join(unit.unit_id for unit in chunk)
                 message = f"{type(exc).__name__}: {exc} [{ids}]"
+                if allow_offline_fallback and active_backend.name != OFFLINE_MODEL and _is_network_error(exc):
+                    log.warning("Layer 2 API network failure (%s): %s", type(exc).__name__, exc)
+                    return chunk, None, message, True
                 log.warning("Layer 2 chunk failed: %s", message)
-                return chunk, None, message
-            return chunk, verdict, None
+                return chunk, None, message, False
+            return chunk, verdict, None, False
 
-    results = await asyncio.gather(*(run_chunk(chunk) for chunk in chunks))
+    results: list[tuple[list[CodeUnit], ChunkVerdict | None, str | None, str]] = []
+    remote_model = backend.name
+    if chunks:
+        can_fallback = allow_offline_fallback and backend.name != OFFLINE_MODEL
+        if can_fallback:
+            first_chunk, first_verdict, first_err, network_down = await run_chunk(backend, chunks[0])
+            if network_down:
+                log.warning(fallback_notice)
+                offline_backend = OfflineHeuristicBackend()
+                offline_backend.bind_catalog(list(ctx.units))
+                backend = offline_backend
+                stats.mode = "offline"
+                stats.fallback_reason = fallback_notice
+                # Re-query cache under OFFLINE_MODEL so remote cache hits are not mixed with offline mode.
+                cached.clear()
+                risks.clear()
+                cache.model = backend.name
+                stats.cache_hits = 0
+                offline_runs = await asyncio.gather(*(run_chunk(backend, chunk) for chunk in chunks))
+                results = [(c, v, e, backend.name) for c, v, e, _net in offline_runs]
+            else:
+                results.append((first_chunk, first_verdict, first_err, remote_model))
+                if len(chunks) > 1:
+                    rest_runs = await asyncio.gather(*(run_chunk(backend, chunk) for chunk in chunks[1:]))
+                    failed_chunks = [c for c, _v, _e, net_down in rest_runs if net_down]
+                    for c, v, e, net_down in rest_runs:
+                        if not net_down:
+                            results.append((c, v, e, remote_model))
+                    if failed_chunks:
+                        log.warning(fallback_notice)
+                        stats.fallback_reason = fallback_notice
+                        stats.mode = "offline"
+                        offline_backend = OfflineHeuristicBackend()
+                        offline_backend.bind_catalog(list(ctx.units))
+                        fallback_runs = await asyncio.gather(*(run_chunk(offline_backend, c) for c in failed_chunks))
+                        results.extend((oc, ov, oe, offline_backend.name) for oc, ov, oe, _on in fallback_runs)
+        else:
+            raw_runs = await asyncio.gather(*(run_chunk(backend, chunk) for chunk in chunks))
+            results = [(c, v, e, remote_model) for c, v, e, _net in raw_runs]
+
     judged = dict(cached)
     expected = set(LAYER2_RULE_IDS)
-    for chunk, verdict, error in results:
-        stats.requests += 1
-        if error or verdict is None:
-            stats.errors.append(error or "empty chunk verdict")
-            continue
-        stats.input_tokens += verdict.input_tokens
-        for unit in chunk:
-            scores = verdict.scores.get(unit.unit_id, {})
-            missing = expected - set(scores)
-            risk = verdict.severity.get(unit.unit_id)
-            if risk is None and scores:
-                risk = module_risk_from_scores(scores)
-            if risk is not None:
-                risks[unit.unit_id] = risk
-            if missing:
-                stats.errors.append(
-                    f"incomplete scores for {unit.unit_id}: missing {', '.join(sorted(missing))}"
-                )
-            else:
-                cache.put(unit, ctx.auth_context, scores, module_risk=risk)
-            if scores:
-                judged[unit.unit_id] = scores
+    original_cache_model = cache.model
+    try:
+        for chunk, verdict, error, chunk_model in results:
+            stats.requests += 1
+            if error or verdict is None:
+                stats.errors.append(error or "empty chunk verdict")
+                continue
+            stats.input_tokens += verdict.input_tokens
+            cache.model = chunk_model
+            for unit in chunk:
+                scores = verdict.scores.get(unit.unit_id, {})
+                missing = expected - set(scores)
+                risk = verdict.severity.get(unit.unit_id)
+                if risk is None and scores:
+                    risk = module_risk_from_scores(scores)
+                if risk is not None:
+                    risks[unit.unit_id] = risk
+                if missing:
+                    stats.errors.append(
+                        f"incomplete scores for {unit.unit_id}: missing {', '.join(sorted(missing))}"
+                    )
+                else:
+                    cache.put(unit, ctx.auth_context, scores, module_risk=risk)
+                if scores:
+                    judged[unit.unit_id] = scores
+    finally:
+        cache.model = original_cache_model
     stats.units_judged = len(judged)
 
     findings: list[Finding] = []
@@ -570,6 +676,7 @@ def judge(
     threshold: float = DEFAULT_THRESHOLD,
     skip_unit_ids: set[str] | frozenset[str] = frozenset(),
     concurrency: int = 4,
+    allow_offline_fallback: bool = False,
 ) -> tuple[list[Finding], JudgeStats]:
     """Synchronous wrapper around :func:`judge_async`."""
     return asyncio.run(
@@ -580,6 +687,7 @@ def judge(
             threshold=threshold,
             skip_unit_ids=skip_unit_ids,
             concurrency=concurrency,
+            allow_offline_fallback=allow_offline_fallback,
         )
     )
 

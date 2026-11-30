@@ -34,8 +34,11 @@ def estimated_cost(input_tokens: int) -> float:
 def compute_scores(findings: list[Finding]) -> tuple[int, int]:
     """Return ``(security_score, slop_score)`` in ``0..100``.
 
-    Layer 1 findings pay the full severity penalty. Layer 2 penalties are
-    scaled by the calibrated probability.
+    ``security_score`` starts at ``100`` (clean) and decreases with security
+    penalties; ``slop_score`` starts at ``0`` (zero slop) and increases with
+    slop penalties, clamped to ``0..100``. Layer 1 findings pay the full
+    severity penalty. Layer 2 penalties are scaled by the calibrated
+    probability.
     """
     security = 0.0
     slop = 0.0
@@ -48,7 +51,7 @@ def compute_scores(findings: list[Finding]) -> tuple[int, int]:
             security += penalty
         else:
             slop += penalty
-    return _clamp_score(100.0 - security), _clamp_score(100.0 - slop)
+    return _clamp_score(100.0 - security), _clamp_score(slop)
 
 
 def _clamp_score(value: float) -> int:
@@ -133,6 +136,8 @@ def _render_full(result: ScanResult, console: Console) -> None:
     console.print(f"input tokens: {judge.input_tokens}  estimated cost: ${cost:.6f} ($0.10/1M)")
     if result.review is not None:
         console.print(f"review tier {result.review.tier}: {result.review.reason}", markup=False)
+    if judge.fallback_reason:
+        console.print(f"note: {judge.fallback_reason}", markup=False)
     if judge.errors:
         console.print(
             f"[bold red]ERROR[/bold red] {len(judge.errors)} Layer-2 chunk(s) failed"
@@ -208,6 +213,8 @@ def to_markdown(result: ScanResult) -> str:
         f"- Estimated cost: ${estimated_cost(judge.input_tokens):.6f}",
         f"- Duration: {result.duration_s:.2f}s",
     ]
+    if judge.fallback_reason:
+        lines.append(f"- Layer 2 fallback: {judge.fallback_reason}")
     if result.diff_base:
         lines.append(f"- Diff base: {result.diff_base}")
     lines.append("")
@@ -287,7 +294,10 @@ def write_markdown(result: ScanResult, path: Path | str) -> None:
 def to_sarif(result: ScanResult) -> dict[str, object]:
     """SARIF 2.1.0 document. Paths are repo-relative POSIX."""
     results = []
+    root_path = Path(result.root)
     for finding in result.findings:
+        if finding.rule_id == "D6c.pr_prose_slop" and not (root_path / finding.file).is_file():
+            continue
         end_line = finding.end_line if finding.end_line is not None else finding.line
         results.append(
             {
@@ -453,6 +463,7 @@ def to_json(result: ScanResult) -> dict[str, object]:
             "requests": judge.requests,
             "input_tokens": judge.input_tokens,
             "estimated_cost_usd": estimated_cost(judge.input_tokens),
+            "fallback_reason": judge.fallback_reason,
             "errors": list(judge.errors),
         },
         "review": _review_json(result),

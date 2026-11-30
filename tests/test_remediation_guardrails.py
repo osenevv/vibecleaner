@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from vibecleaner.agents.transport import _ssl_context
+from vibecleaner.baseline import BaselineDiff, BaselineError, load_baseline
 from vibecleaner.cli import main
 from vibecleaner.deterministic import detect_expired_ttls
 from vibecleaner.fix_contract import Verdict
@@ -88,9 +89,34 @@ def test_scan_baseline_ratchet_cli(tmp_path: Path, capsys: pytest.CaptureFixture
     regressed = json.loads(capsys.readouterr().out)
     assert regressed["baseline"]["regressed"] is True
     assert regressed["baseline"]["new_findings_count"] == 1
+    assert regressed["baseline"]["slop_delta"] > 0
 
     # Missing explicit baseline file -> exit 2.
     assert main(["scan", str(tmp_path), "--mode", "offline", "--no-cache", "--no-report", "--baseline", str(tmp_path / "missing.json")]) == 2
+
+
+def test_baseline_slop_polarity_and_v1_rejected(tmp_path: Path) -> None:
+    # With 0 = zero slop, a positive slop_delta means slop increased (regression),
+    # while a negative slop_delta means slop decreased (clean lookalike).
+    assert BaselineDiff(new_findings=(), resolved_count=0, security_delta=0, slop_delta=5, fail_on="low").regressed is True
+    assert BaselineDiff(new_findings=(), resolved_count=1, security_delta=0, slop_delta=-5, fail_on="low").regressed is False
+
+    v1_path = tmp_path / "v1_baseline.json"
+    v1_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "security_score": 100,
+                "slop_score": 100,
+                "findings_total": 0,
+                "by_severity": {},
+                "fingerprints": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BaselineError, match="expected 2"):
+        load_baseline(v1_path)
 
 
 def test_triage_keep_fix_rebuild_and_codeowners(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

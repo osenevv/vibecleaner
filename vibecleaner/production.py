@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import json
 import os
 import re
@@ -10,9 +11,10 @@ from pathlib import Path, PurePosixPath
 
 from vibecleaner.deslop import _is_test_path
 from vibecleaner.imports import _go_declared, _node_declared, _python_declared
-from vibecleaner.models import Finding, Language, SourceFile
+from vibecleaner.models import RULES, Finding, Language, Severity, SourceFile
+from vibecleaner.ts_parse import parse_python_ast
 
-__all__ = ["production_findings", "suppress"]
+__all__ = ["detect_sinks", "detect_weak_crypto", "has_repo_node_integration", "production_findings", "suppress"]
 
 _POPULAR = frozenset(
     {
@@ -178,7 +180,7 @@ def _weak_crypto(files: list[SourceFile]) -> list[Finding]:
 
 def _python_crypto(source: SourceFile) -> list[Finding]:
     try:
-        tree = ast.parse(source.text)
+        tree = parse_python_ast(source.text, source.path)
     except SyntaxError:
         return []
     found: list[Finding] = []
@@ -239,27 +241,221 @@ def _distance(left: str, right: str) -> int:
 
 
 _STATIC_INNER_HTML = re.compile(r"""\.innerHTML\s*=\s*(?:'[^']*'|"[^"]*"|`[^`$]*`)\s*;?\s*$""")
+_INNER_HTML_ASSIGN = re.compile(r"\.innerHTML\s*=\s*(.+)$")
+_DANGEROUS_HTML_TOKEN = re.compile(r"\bdangerouslySetInnerHTML\b")
+_SANITIZER_CALL_PREFIX = re.compile(
+    r"^(?:DOMPurify\.sanitize|sanitizeHtml|sanitize_html|bleach\.clean|nh3\.clean|xss)\s*\("
+)
+_PURE_NUMERIC_RHS = re.compile(
+    r"^(?:-?\d+(?:\.\d+)?|(?:Number|parseInt|parseFloat)\s*\([^()]+\)|[A-Za-z_][\w.]*\.toFixed\s*\([^()]*\)|[A-Za-z_][\w.]*\.length)$"
+)
+_NODE_SHELL_CONTEXT = re.compile(
+    r"(?:require\(\s*['\"](?:node:)?child_process['\"]\s*\)"
+    r"|from\s+['\"](?:node:)?child_process['\"]"
+    r"|nodeIntegration\s*:\s*true"
+    r"|window\.require\s*\("
+    r"|\bipcRenderer\b"
+    r"|from\s+['\"]electron['\"]"
+    r"|require\(\s*['\"]electron['\"]\s*\)"
+    r"|\bdv\.container\b"
+    r"|from\s+['\"]obsidian['\"]"
+    r"|require\(\s*['\"]obsidian['\"]\s*\))"
+)
+_NODE_INTEGRATION_TRUE = re.compile(r"\bnodeIntegration\s*:\s*true\b")
+_JS_COMMENT_OR_STRING = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`"
+)
 _ALL_CAPS = re.compile(r"^[A-Z][A-Z0-9_]+$")
 
 
 _DOC_SUFFIXES = frozenset({".md", ".mdx", ".rst", ".txt"})
 
 
-def _sinks(files: list[SourceFile]) -> list[Finding]:
+def _is_sanitized_or_numeric_rhs(rhs: str) -> bool:
+    expr = rhs.strip().rstrip(";").strip()
+    if not expr:
+        return False
+    if _PURE_NUMERIC_RHS.fullmatch(expr):
+        return True
+    match = _SANITIZER_CALL_PREFIX.match(expr)
+    if match is None:
+        return False
+    open_idx = match.end() - 1
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for idx in range(open_idx, len(expr)):
+        ch = expr[idx]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in {"'", '"', "`"}:
+            in_quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                trailing = expr[idx + 1 :].strip()
+                return trailing in {"", ".toString()"}
+    return False
+
+
+def _critical_sink_finding(source: SourceFile, line: int, message: str) -> Finding:
+    spec = replace(RULES["D5.unsafe_sink"], severity=Severity.CRITICAL)
+    return Finding(rule_id="D5.unsafe_sink", file=source.path, line=line, message=message, rule_spec=spec)
+
+
+def _strip_js_comments_and_strings(text: str) -> str:
+    return _JS_COMMENT_OR_STRING.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+
+
+def _strip_js_comments_only(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith(("//", "/*")):
+            return "\n" * tok.count("\n")
+        return tok
+
+    return _JS_COMMENT_OR_STRING.sub(_repl, text)
+
+
+def _extract_balanced_html_expr(text: str, pos: int) -> str | None:
+    """Parse ``= {{ __html: <expr> }}`` starting at ``pos`` after ``dangerouslySetInnerHTML``."""
+    length = len(text)
+    idx = pos
+    while idx < length and text[idx].isspace():
+        idx += 1
+    if idx >= length or text[idx] != "=":
+        return None
+    idx += 1
+    while idx < length and text[idx].isspace():
+        idx += 1
+    if idx >= length or text[idx] != "{":
+        return None
+    idx += 1
+    while idx < length and text[idx].isspace():
+        idx += 1
+    if idx >= length or text[idx] != "{":
+        return None
+    idx += 1
+    key_match = re.match(r"\s*__html\s*:", text[idx:])
+    if key_match is None:
+        return None
+    expr_start = idx + key_match.end()
+    idx = expr_start
+    brace_depth = 1
+    in_quote: str | None = None
+    escaped = False
+    while idx < length:
+        ch = text[idx]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        elif ch in ("'", '"', "`"):
+            in_quote = ch
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth == 0:
+                return text[expr_start:idx].strip()
+        idx += 1
+    return None
+
+
+def _iter_dangerous_html_props(text: str) -> list[tuple[int, str | None]]:
+    """Return ``(line_number, html_expr_or_none)`` for each non-comment ``dangerouslySetInnerHTML``."""
+    cleaned = _strip_js_comments_only(text)
+    hits: list[tuple[int, str | None]] = []
+    for match in _DANGEROUS_HTML_TOKEN.finditer(cleaned):
+        line_start = cleaned.rfind("\n", 0, match.start()) + 1
+        prefix = cleaned[line_start : match.start()].lstrip()
+        if prefix.startswith(("'", '"', "`")):
+            continue
+        line_no = cleaned.count("\n", 0, match.start()) + 1
+        expr = _extract_balanced_html_expr(cleaned, match.end())
+        hits.append((line_no, expr))
+    return hits
+
+
+def has_repo_node_integration(files: list[SourceFile]) -> bool:
+    """Return True when any non-test source file enables Electron ``nodeIntegration: true``."""
+    return any(
+        not _is_test_path(sf.path)
+        and sf.line_offset == 0
+        and _NODE_INTEGRATION_TRUE.search(_strip_js_comments_and_strings(sf.text)) is not None
+        for sf in files
+    )
+
+
+def detect_weak_crypto(files: list[SourceFile]) -> list[Finding]:
+    """Public entry point for weak-crypto detection (including embedded Markdown fences)."""
+    return _weak_crypto(files)
+
+
+def detect_sinks(files: list[SourceFile], *, repo_node_integration: bool | None = None) -> list[Finding]:
+    """Public entry point for unsafe-sink detection (including embedded Markdown fences)."""
+    return _sinks(files, repo_node_integration=repo_node_integration)
+
+
+def _sinks(files: list[SourceFile], *, repo_node_integration: bool | None = None) -> list[Finding]:
+    has_node_int = has_repo_node_integration(files) if repo_node_integration is None else repo_node_integration
     found: list[Finding] = []
     for source in files:
-        if _is_test_path(source.path) or Path(source.path).suffix.lower() in _DOC_SUFFIXES:
+        if _is_test_path(source.path):
+            continue
+        if source.line_offset == 0 and Path(source.path).suffix.lower() in _DOC_SUFFIXES:
             continue
         if source.language == Language.PYTHON:
             found.extend(_python_sinks(source))
             continue
-        for index, line in enumerate(source.text.splitlines(), start=1):
-            if line.lstrip().startswith(("'", '"', "`")):
+        stripped_text = _strip_js_comments_only(source.text)
+        node_rce_context = has_node_int or bool(_NODE_SHELL_CONTEXT.search(stripped_text))
+        dangerous_lines: set[int] = set()
+        for line_no, expr in _iter_dangerous_html_props(source.text):
+            dangerous_lines.add(line_no)
+            if expr is not None and _is_sanitized_or_numeric_rhs(expr):
                 continue
-            if "dangerouslySetInnerHTML" in line:
-                found.append(_hit("D5.unsafe_sink", source, index, "Raw HTML is rendered from data"))
-            elif re.search(r"\.innerHTML\s*=", line) and not _STATIC_INNER_HTML.search(line):
-                found.append(_hit("D5.unsafe_sink", source, index, "Raw HTML is rendered from data"))
+            if node_rce_context:
+                found.append(
+                    _critical_sink_finding(
+                        source,
+                        line_no,
+                        "Raw HTML is rendered from data in a Node-integrated/Electron context (DOM XSS can escalate to local RCE)",
+                    )
+                )
+            else:
+                found.append(_hit("D5.unsafe_sink", source, line_no, "Raw HTML is rendered from data"))
+        for index, line in enumerate(source.text.splitlines(), start=1):
+            if index in dangerous_lines:
+                continue
+            stripped = line.lstrip()
+            if stripped.startswith(("'", '"', "`", "//", "/*", "*")):
+                continue
+            assign_match = _INNER_HTML_ASSIGN.search(line)
+            if assign_match is not None and not _STATIC_INNER_HTML.search(line):
+                if _is_sanitized_or_numeric_rhs(assign_match.group(1)):
+                    continue
+                if node_rce_context:
+                    found.append(
+                        _critical_sink_finding(
+                            source,
+                            index,
+                            "Raw HTML is rendered from data in a Node-integrated/Electron context (DOM XSS can escalate to local RCE)",
+                        )
+                    )
+                else:
+                    found.append(_hit("D5.unsafe_sink", source, index, "Raw HTML is rendered from data"))
     return found
 
 
@@ -378,7 +574,7 @@ def _collect_safe_sql_locals(fn: ast.AST) -> set[str]:
 
 def _python_sinks(source: SourceFile) -> list[Finding]:
     try:
-        tree = ast.parse(source.text)
+        tree = parse_python_ast(source.text, source.path)
     except SyntaxError:
         return []
     found: list[Finding] = []
@@ -450,7 +646,7 @@ def _races(files: list[SourceFile]) -> list[Finding]:
         if source.language != Language.PYTHON or _is_test_path(source.path):
             continue
         try:
-            tree = ast.parse(source.text)
+            tree = parse_python_ast(source.text, source.path)
         except SyntaxError:
             continue
         targets = _thread_targets(tree)
@@ -501,7 +697,7 @@ def _timeouts(files: list[SourceFile]) -> list[Finding]:
 
 def _python_timeouts(source: SourceFile) -> list[Finding]:
     try:
-        tree = ast.parse(source.text)
+        tree = parse_python_ast(source.text, source.path)
     except SyntaxError:
         return []
     found: list[Finding] = []
@@ -697,7 +893,7 @@ def _tests(files: list[SourceFile]) -> list[Finding]:
 
 def _python_tests(source: SourceFile) -> list[Finding]:
     try:
-        tree = ast.parse(source.text)
+        tree = parse_python_ast(source.text, source.path)
     except SyntaxError:
         return []
     found: list[Finding] = []
@@ -773,7 +969,7 @@ def _telemetry(files: list[SourceFile]) -> list[Finding]:
         if source.language != Language.PYTHON or _is_test_path(source.path):
             continue
         try:
-            tree = ast.parse(source.text)
+            tree = parse_python_ast(source.text, source.path)
         except SyntaxError:
             continue
         for node in tree.body:
@@ -816,7 +1012,7 @@ def _loop_io(files: list[SourceFile]) -> list[Finding]:
         if source.language != Language.PYTHON or _is_test_path(source.path):
             continue
         try:
-            tree = ast.parse(source.text)
+            tree = parse_python_ast(source.text, source.path)
         except SyntaxError:
             continue
         for node in ast.walk(tree):
@@ -858,7 +1054,7 @@ def _boundary(files: list[SourceFile]) -> list[Finding]:
         if source.language != Language.PYTHON:
             continue
         try:
-            tree = ast.parse(source.text)
+            tree = parse_python_ast(source.text, source.path)
         except SyntaxError:
             continue
         for node in tree.body:

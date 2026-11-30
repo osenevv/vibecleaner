@@ -108,10 +108,87 @@ _RULES: tuple[tuple[str, str, str], ...] = (
 )
 
 _COMPILED = tuple((cat, re.compile(pat, re.I | re.M), note) for cat, pat, note in _RULES)
-_FENCE = re.compile(r"```.*?```", re.S)
+_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|\Z)", re.M)
 _INLINE_CODE = re.compile(r"`[^`\n]+`")
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 _HTML_SKIP = re.compile(r"<(script|style|pre|code)\b.*?</\1>", re.S | re.I)
 _HTML_TAG = re.compile(r"<[^>]+>")
+_URL_STRIP_RE = re.compile(r"https?://\S+")
+_WORD_RE = re.compile(r"\b[A-Za-z0-9_'-]+\b")
+_CHECKLIST_RE = re.compile(r"^\s*[-*]\s+\[[ xX]\]\s+", re.MULTILINE)
+_FILE_BULLET_RE = re.compile(
+    r"^\s*[-*]\s+(?:\*\*|`)?[\w./-]+\.(?:py|ts|tsx|js|jsx|sql|go|rs|cs|java|rb|json|ya?ml|md)(?:\*\*|`)?(?:\s*[:—–]|\s+-\s)",
+    re.MULTILINE,
+)
+_CONCISE_SUMMARY_RE = re.compile(r"(?im)^(?:#{1,3}\s*(?:tl;?dr|summary)|tl;?dr\s*:)")
+
+
+def check_pr_description(
+    text: str,
+    *,
+    max_words: int = 400,
+    source_label: str = "PR_DESCRIPTION.md",
+) -> list[Finding]:
+    """Flag unreadable AI-generated wall-of-text PR descriptions (``D6c.pr_prose_slop``)."""
+    if max_words < 1:
+        raise ValueError("max_words must be at least 1")
+    no_fences = _blank_spans(_FENCE, text)
+    no_comments = _blank_spans(_HTML_COMMENT, no_fences)
+    if not no_comments.strip():
+        return []
+
+    prose_only = _blank_spans(_INLINE_CODE, no_comments)
+    words = _WORD_RE.findall(_URL_STRIP_RE.sub(" ", prose_only))
+    word_count = len(words)
+    tic_hits: list[tuple[int, str]] = []
+    prose_lines = prose_only.splitlines()
+    for lineno, line in enumerate(prose_lines, start=1):
+        if not line.strip():
+            continue
+        for category, pattern, _note in _COMPILED:
+            if category == "diff-anchored":
+                continue
+            if pattern.search(line):
+                tic_hits.append((lineno, category))
+                break
+
+    checklists = len(_CHECKLIST_RE.findall(prose_only))
+    file_bullets = len(_FILE_BULLET_RE.findall(no_comments))
+    nonblank_top = [ln for ln in prose_lines if ln.strip()][:12]
+    has_top_summary = bool(_CONCISE_SUMMARY_RE.search("\n".join(nonblank_top)))
+
+    reasons: list[str] = []
+    summary_limit = int(max_words * 1.5)
+    if has_top_summary:
+        if word_count > summary_limit:
+            reasons.append(f"{word_count} words exceeds {summary_limit}-word readability limit (with summary)")
+    elif word_count > max_words:
+        reasons.append(f"{word_count} words exceeds {max_words}-word readability limit")
+    if len(tic_hits) >= 3:
+        cats = ", ".join(sorted({cat for _, cat in tic_hits})[:4])
+        reasons.append(f"{len(tic_hits)} LLM prose tic lines ({cats})")
+    if checklists >= 10:
+        reasons.append(f"{checklists} boilerplate checklist items")
+    if file_bullets >= 8:
+        reasons.append(f"{file_bullets} file-by-file diff restatement bullets")
+
+    if not reasons:
+        return []
+    visible_lines = no_comments.splitlines()
+    if tic_hits:
+        first_line = tic_hits[0][0]
+    else:
+        first_line = next((idx for idx, ln in enumerate(visible_lines, start=1) if ln.strip()), 1)
+    snippet_line = visible_lines[first_line - 1].strip() if 1 <= first_line <= len(visible_lines) else ""
+    return [
+        Finding(
+            rule_id="D6c.pr_prose_slop",
+            file=source_label,
+            line=first_line,
+            message="PR description is an unreadable AI wall of text: " + "; ".join(reasons),
+            snippet=snippet_line[:160],
+        )
+    ]
 
 
 def detect_prose_tics(source: SourceFile) -> list[Finding]:

@@ -7,9 +7,12 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from vibecleaner.churn import detect_file_thrash, git_scan_prefix, strip_git_prefix
 from vibecleaner.collector import _is_test_unit_path, collect
 from vibecleaner.deterministic import run_deterministic
 from vibecleaner.models import Category, Finding, Language, RiskTier, Severity
+from vibecleaner.production import suppress
+from vibecleaner.project_rules import apply_project_rules, load_project_rules
 
 _CODE_LANGUAGES = frozenset(
     {Language.PYTHON, Language.TYPESCRIPT, Language.TSX, Language.JAVASCRIPT, Language.CSHARP, Language.SQL}
@@ -48,6 +51,7 @@ class ModuleTriage:
 class TriageReport:
     root: Path
     modules: tuple[ModuleTriage, ...]
+    days: int = 90
 
     @property
     def counts(self) -> dict[str, int]:
@@ -61,6 +65,7 @@ class TriageReport:
     def to_dict(self) -> dict[str, object]:
         return {
             "root": str(self.root),
+            "days": self.days,
             "counts": self.counts,
             "high_risk_paths": list(self.high_risk_paths),
             "modules": [m.to_dict() for m in self.modules],
@@ -70,11 +75,19 @@ class TriageReport:
 def run_triage(root: Path, *, days: int = 90) -> TriageReport:
     """Classify every production module as Keep, Fix, or Rebuild from risk, findings, LOC, and git churn."""
     resolved = Path(root).expanduser().resolve()
+    rules = load_project_rules(resolved)
     ctx = collect(resolved)
-    findings = run_deterministic(ctx)
+    allowed_paths = {sf.path for sf in ctx.files}
+    findings = suppress(
+        ctx.files,
+        run_deterministic(ctx)
+        + apply_project_rules(rules, ctx.files)
+        + detect_file_thrash(resolved, days=min(days, 14), allowed_paths=allowed_paths),
+    )
     by_file: dict[str, list[Finding]] = {}
     for finding in findings:
         by_file.setdefault(finding.file, []).append(finding)
+    thrashing_files = {f.file for f in findings if f.rule_id == "D9.file_thrash"}
     churn = _git_churn(resolved, days=days)
 
     from vibecleaner.risk import classify_file
@@ -91,7 +104,7 @@ def run_triage(root: Path, *, days: int = 90) -> TriageReport:
         god = any(f.rule_id == "D6a.god_file" for f in file_hits)
         loc = sum(1 for line in sf.text.splitlines() if line.strip())
         touches = churn.get(sf.path, 0)
-        decision, reason = _decide(risk, sec_hits, slop_hits, crit_hits, god, loc, touches)
+        decision, reason = _decide(risk, sec_hits, slop_hits, crit_hits, god, loc, touches, sf.path in thrashing_files)
         triaged.append(
             ModuleTriage(
                 path=sf.path,
@@ -107,7 +120,7 @@ def run_triage(root: Path, *, days: int = 90) -> TriageReport:
         )
 
     triaged.sort(key=lambda m: (_DECISION_ORDER[m.decision], _RISK_ORDER[m.risk], -m.critical_hits, -m.slop_hits, m.path))
-    return TriageReport(root=resolved, modules=tuple(triaged))
+    return TriageReport(root=resolved, modules=tuple(triaged), days=days)
 
 
 def _decide(
@@ -118,13 +131,19 @@ def _decide(
     god: bool,
     loc: int,
     churn: int,
+    thrashing: bool = False,
 ) -> tuple[str, str]:
+    if thrashing and (risk is RiskTier.HIGH or god or loc >= 300):
+        return "rebuild", "high-churn file thrashing without tests; stabilize interface and rebuild cleanly"
     if risk is RiskTier.HIGH and (crit_hits > 0 or slop_hits >= 5) and (loc >= 300 or churn >= 5 or god):
         return "rebuild", "high-risk module with heavy debt/churn; redesign behind a clean interface"
     if god and (slop_hits >= 6 or churn >= 5):
         return "rebuild", "oversized god file with high slop or churn; split by bounded context"
     if crit_hits > 0 or sec_hits > 0:
-        return "fix", f"{sec_hits} security finding(s) ({crit_hits} critical) require targeted hardening"
+        extra = " and file thrashing without tests (D9.file_thrash)" if thrashing else ""
+        return "fix", f"{sec_hits} security finding(s) ({crit_hits} critical){extra} require targeted hardening"
+    if thrashing:
+        return "fix", "file thrashing without test convergence (D9.file_thrash); add characterization tests first"
     if slop_hits > 0:
         return "fix", f"{slop_hits} slop/debt finding(s) eligible for incremental remediation"
     if risk is RiskTier.HIGH and churn >= 3:
@@ -182,7 +201,7 @@ def render_triage_markdown(report: TriageReport) -> str:
         f"- **Keep:** {counts['keep']} module(s)",
         f"- **High-risk paths (human sign-off):** {len(report.high_risk_paths)}",
         "",
-        "| Decision | Risk | Module | LOC | 90d Churn | Security | Slop | Rationale |",
+        f"| Decision | Risk | Module | LOC | {report.days}d Churn | Security | Slop | Rationale |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
     ]
     for mod in report.modules:
@@ -195,12 +214,18 @@ def render_triage_markdown(report: TriageReport) -> str:
 
 
 def _git_churn(root: Path, *, days: int) -> dict[str, int]:
+    prefix = git_scan_prefix(root)
+    cmd = ["git", "-c", "core.quotepath=false", "log", f"--since={days}.days", "--name-only", "--pretty=format:"]
+    if prefix:
+        cmd.extend(["--", "."])
     try:
         proc = subprocess.run(
-            ["git", "log", f"--since={days}.days", "--name-only", "--pretty=format:"],
+            cmd,
             cwd=root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -211,6 +236,9 @@ def _git_churn(root: Path, *, days: int) -> dict[str, int]:
     counts: Counter[str] = Counter()
     for line in proc.stdout.splitlines():
         rel = line.strip().replace("\\", "/")
-        if rel:
-            counts[rel] += 1
+        if not rel:
+            continue
+        local = strip_git_prefix(rel, prefix)
+        if local:
+            counts[local] += 1
     return dict(counts)

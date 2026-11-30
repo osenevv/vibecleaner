@@ -10,7 +10,7 @@ from pathlib import Path
 from vibecleaner.models import Finding, ScanResult, Severity
 from vibecleaner.reporter import compute_scores
 
-BASELINE_VERSION = 1
+BASELINE_VERSION = 2
 DEFAULT_BASELINE_REL = ".vibecleaner/baseline.json"
 
 
@@ -44,10 +44,17 @@ class BaselineDiff:
     resolved_count: int
     security_delta: int
     slop_delta: int
+    fail_on: str = "high"
 
     @property
     def regressed(self) -> bool:
-        return bool(self.new_findings) or self.security_delta < 0 or self.slop_delta < 0
+        if self.fail_on == "none":
+            return False
+        if self.new_findings:
+            return True
+        if self.fail_on == "low":
+            return self.security_delta < 0 or self.slop_delta > 0
+        return False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -154,4 +161,5 @@ def compare_baseline(result: ScanResult, baseline: BaselineSnapshot, *, fail_on:
         resolved_count=resolved,
         security_delta=sec_score - baseline.security_score,
         slop_delta=slop_score - baseline.slop_score,
+        fail_on=fail_on,
     )

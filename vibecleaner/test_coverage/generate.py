@@ -17,6 +17,7 @@ from vibecleaner.test_coverage.models import (
     SymbolInfo,
     TestFramework,
 )
+from vibecleaner.ts_parse import parse_python_ast
 from vibecleaner.verify.sandbox import HostSandbox
 from vibecleaner.verify.tamper import check_tamper, snapshot
 
@@ -145,8 +146,23 @@ def generate_missing_tests(
 
     tamper = check_tamper(before, root)
     if tamper.verdict is Verdict.REVISE:
+        from dataclasses import replace
+
+        from vibecleaner.verify.snapshot import restore_snapshot
+
+        restore_snapshot(before, root)
         detail = "; ".join(ev.summary for ev in tamper.evidence)
-        return GenerationSummary(results=tuple(results), tamper_blocked=True, tamper_detail=detail)
+        rolled = tuple(
+            replace(
+                item,
+                status="failed_rolled_back",
+                detail=f"Rolled back due to tamper guard: {detail}",
+            )
+            if item.status in {"verified", "created", "failed_kept"}
+            else item
+            for item in results
+        )
+        return GenerationSummary(results=rolled, tamper_blocked=True, tamper_detail=detail)
     return GenerationSummary(results=tuple(results))
 
 
@@ -186,13 +202,23 @@ def _target_test_path(root: Path, mod: ModuleCoverage, framework: TestFramework)
         candidate = tests_dir / f"test_{stem}.py"
         if not candidate.exists():
             return candidate
-        return tests_dir / f"test_{stem}_coverage.py"
+        candidate = tests_dir / f"test_{stem}_coverage.py"
+        idx = 2
+        while candidate.exists():
+            candidate = tests_dir / f"test_{stem}_coverage_{idx}.py"
+            idx += 1
+        return candidate
     ext = ".test.ts" if mod.language in {"typescript", "tsx"} else ".test.js"
     parent = root / pure.parent
     candidate = parent / f"{pure.stem}{ext}"
     if not candidate.exists():
         return candidate
-    return parent / f"{pure.stem}.coverage{ext}"
+    candidate = parent / f"{pure.stem}.coverage{ext}"
+    idx = 2
+    while candidate.exists():
+        candidate = parent / f"{pure.stem}.coverage_{idx}{ext}"
+        idx += 1
+    return candidate
 
 
 def _render_suite(root: Path, mod: ModuleCoverage, framework: TestFramework) -> tuple[str, int]:
@@ -309,7 +335,7 @@ def _render_python_suite(mod: ModuleCoverage) -> tuple[str, int]:
 
     code = "\n".join(lines).rstrip() + "\n"
     try:
-        ast.parse(code)
+        parse_python_ast(code, f"test_{_safe_ident(PurePosixPath(mod.path).stem)}.py")
     except SyntaxError:
         return "", 0
     return code, count

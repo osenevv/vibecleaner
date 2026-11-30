@@ -10,7 +10,7 @@ from vibecleaner.decision_judge import judge, select_backend, units_to_skip
 from vibecleaner.models import DEFAULT_THRESHOLD, PROJECT_RULE_PREFIX, RULES, Finding, Language, ScanContext, ScanResult
 from vibecleaner.patcher import generate_fixes
 from vibecleaner.project_rules import apply_project_rules, load_project_rules
-from vibecleaner.risk import route_review
+from vibecleaner.risk import compute_diff_churn, route_review
 
 _ANALYZED_LANGUAGES = frozenset(
     {
@@ -74,6 +74,7 @@ def run_scan(
         cache,
         threshold=threshold,
         skip_unit_ids=skip,
+        allow_offline_fallback=(mode.strip().lower() == "auto"),
     )
     cache.save()
     findings: list[Finding] = layer1 + layer2
@@ -81,6 +82,7 @@ def run_scan(
         generate_fixes(findings, ctx)
     findings.sort(key=lambda finding: (-finding.severity.rank, finding.file, finding.line))
     supported_code, unsupported_code = _code_coverage(ctx)
+    diff_stats = compute_diff_churn(ctx.files, ctx.changed_files, ctx.changed_lines)
     result = ScanResult(
         root=ctx.root,
         findings=findings,
@@ -88,7 +90,14 @@ def run_scan(
         judge=stats,
         duration_s=time.perf_counter() - started,
         diff_base=diff_base,
-        review=route_review(ctx.files, findings, ctx.changed_files),
+        review=route_review(
+            ctx.files,
+            findings,
+            ctx.changed_files,
+            diff_stats=diff_stats,
+            min_prod_files=project_rules.diff_escalation.min_prod_files,
+            min_added_lines=project_rules.diff_escalation.min_added_lines,
+        ),
         project_rule_specs=tuple(
             RULES[PROJECT_RULE_PREFIX + rule.id] for rule in project_rules.rules
         ),

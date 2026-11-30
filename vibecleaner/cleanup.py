@@ -10,6 +10,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -45,7 +46,7 @@ from vibecleaner.deslop import (
 from vibecleaner.models import Finding, Language, SourceFile
 from vibecleaner.production import production_findings, suppress
 from vibecleaner.prose import _COMPILED, _SKIP_NAMES as _PROSE_SKIP_NAMES, detect_prose_tics
-from vibecleaner.ts_parse import node_text, parse_root
+from vibecleaner.ts_parse import node_text, parse_python_ast, parse_root
 from vibecleaner.workflow.interface import interface_task, page_paths
 
 _HOST_TIMEOUT_S = 180
@@ -134,6 +135,25 @@ _DEBUG_LINE = re.compile(
 )
 
 
+_AUTO_FIXABLE_RULES = frozenset(
+    {
+        "D9.debug_leftover",
+        "D9.larp_comment",
+        "D9.pointless_catch",
+        "D9.unused_private",
+        "D9.duplicate_function",
+        "D9.legacy_fallback",
+        "D9.prompt_leak",
+        "D6a.passthrough_wrapper",
+        "D6c.llm_prose",
+        "surface.gradient",
+        "surface.lorem",
+        "surface.equal_buttons",
+    }
+)
+_BACKUP_SUFFIXES = (".bak", ".orig", ".backup")
+
+
 @dataclass(frozen=True)
 class FixReport:
     changed: tuple[str, ...]
@@ -141,10 +161,83 @@ class FixReport:
     host: str
     workers: int
     held: tuple[str, ...] = ()
+    auto_fixed: tuple[str, ...] = ()
+    needs_host: tuple[str, ...] = ()
 
     @property
     def clean(self) -> bool:
         return not self.remaining and not self.held
+
+
+def _clean_identical_backups(
+    root: Path,
+    files: list[SourceFile],
+    changed: list[str],
+    origins: dict[str, tuple[str, tuple[str, ...]]],
+    skip_rules: frozenset[str],
+) -> None:
+    """Safely remove untracked ``.bak``/``.orig``/``.backup`` files byte-identical to their live counterpart."""
+    if "D9.legacy_fallback" in skip_rules:
+        return
+    tracked: set[str] = set()
+    in_git_repo = (root / ".git").exists()
+    if not in_git_repo:
+        try:
+            rev = subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            in_git_repo = rev.returncode == 0 and rev.stdout.strip() == "true"
+        except (OSError, subprocess.TimeoutExpired):
+            in_git_repo = False
+    if in_git_repo:
+        try:
+            probe = subprocess.run(
+                ["git", "ls-files", "-z"],
+                cwd=root,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if probe.returncode != 0:
+            return
+        tracked = {
+            entry.decode("utf-8", errors="replace").replace("\\", "/")
+            for entry in probe.stdout.split(b"\0")
+            if entry
+        }
+
+    for source in files:
+        if not _in_scope(source.path) or source.path in tracked:
+            continue
+        suffix = next((ext for ext in _BACKUP_SUFFIXES if source.path.endswith(ext)), None)
+        if suffix is None:
+            continue
+        counterpart = root / source.path[: -len(suffix)]
+        if (
+            source.abs_path.is_symlink()
+            or counterpart.is_symlink()
+            or not counterpart.is_file()
+            or classify_file(source.path, source.text) is RiskTier.HIGH
+        ):
+            continue
+        try:
+            if os.path.samefile(source.abs_path, counterpart):
+                continue
+            if source.abs_path.read_bytes() != counterpart.read_bytes():
+                continue
+            source.abs_path.unlink()
+        except OSError:
+            continue
+        if source.path not in changed:
+            changed.append(source.path)
+        _merge_origin_map(origins, {source.path: (source.text, ("D9.legacy_fallback",))})
 
 
 def fix_tree(
@@ -162,7 +255,15 @@ def fix_tree(
     pre_files = {source.path: source.text for source in ctx.files}
     workers = _worker_count(len(ctx.files))
     facts = _fact_words(ctx.files)
-    changed, held, origins = _write_pass(ctx.files, facts, workers, skip_rules)
+    backup_changed: list[str] = []
+    backup_origins: dict[str, tuple[str, tuple[str, ...]]] = {}
+    _clean_identical_backups(root, ctx.files, backup_changed, backup_origins, skip_rules)
+    live_files = [source for source in ctx.files if source.path not in set(backup_changed)]
+    changed, held, origins = _write_pass(live_files, facts, workers, skip_rules)
+    for path in backup_changed:
+        if path not in changed:
+            changed.append(path)
+    _merge_origin_map(origins, backup_origins)
     # A deletion can uncover another proven edit. Stop when a pass writes nothing.
     for _ in range(3):
         if not changed:
@@ -195,12 +296,20 @@ def fix_tree(
     remaining = _remaining(root, final.files, workers)
     if changed and not skip_rules:
         _record_checkpoint(root, origins, pre_files)
+    auto_fixed = tuple(
+        f"{path} ({', '.join(origins[path][1])})" if origins[path][1] else path
+        for path in dict.fromkeys(changed)
+        if path in origins
+    )
+    needs_host = tuple(row for row in remaining if _row_key(row)[2] not in _AUTO_FIXABLE_RULES)
     return FixReport(
         changed=tuple(changed),
         remaining=remaining,
         host=host,
         workers=workers,
         held=tuple(held),
+        auto_fixed=auto_fixed,
+        needs_host=needs_host,
     )
 
 
@@ -914,7 +1023,7 @@ def _apply(raw: bytes, spans: list[tuple[int, int, bytes, str]]) -> bytes:
 def _parses(source: SourceFile, text: str) -> bool:
     if source.language == Language.PYTHON:
         try:
-            ast.parse(text)
+            parse_python_ast(text, source.path)
         except SyntaxError:
             return False
         return True
@@ -1110,6 +1219,8 @@ def _interchangeable(text: str, facts: set[str]) -> bool:
 
 
 def _remaining(root: Path, files: list[SourceFile], workers: int) -> tuple[str, ...]:
+    from vibecleaner.deterministic import detect_silent_exceptions
+
     refs = build_cross_refs(files)
     corpus = "\n".join(source.text for source in files)
     jobs = [source for source in files if _in_scope(source.path)]
@@ -1117,6 +1228,8 @@ def _remaining(root: Path, files: list[SourceFile], workers: int) -> tuple[str, 
     def scan(source: SourceFile) -> list[str]:
         found: list[str] = []
         for finding in detect_deslop(source, corpus, refs):
+            found.append(f"{finding.file}:{finding.line} {finding.rule_id} {finding.message}")
+        for finding in detect_silent_exceptions(source):
             found.append(f"{finding.file}:{finding.line} {finding.rule_id} {finding.message}")
         for finding in detect_prose_tics(source):
             found.append(f"{finding.file}:{finding.line} {finding.rule_id} {finding.message}")
@@ -1195,7 +1308,7 @@ def _host_pass(root: Path, *, use_host: bool) -> str:
         try:
             result = team.host.run_task(root, _one_task(item), timeout_s=_HOST_TIMEOUT_S)
         except (ProviderError, OSError):
-            _restore_others(root, before, allowed)
+            _restore_others(root, before, set())
             return "failed"
         ran = True
         if not result.ok:
@@ -1204,22 +1317,25 @@ def _host_pass(root: Path, *, use_host: bool) -> str:
         _restore_others(root, before, allowed)
         before = {source.path: source.text for source in collect(root).files}
     if pages:
-        _path, prompt = interface_task(pages)
-        allowed_pages = set(pages) | {
-            source.path
-            for source in collect(root).files
-            if PurePosixPath(source.path).suffix.lower() in {".css", ".scss"}
-        }
+        inst_path, prompt = interface_task(pages)
         try:
-            result = team.host.run_task(root, prompt, timeout_s=_HOST_TIMEOUT_S)
-        except (ProviderError, OSError):
-            _restore_others(root, before, set())
-            return "failed"
-        ran = True
-        if not result.ok:
-            _restore_others(root, before, set())
-            return "failed"
-        _restore_others(root, before, allowed_pages)
+            allowed_pages = set(pages) | {
+                source.path
+                for source in collect(root).files
+                if PurePosixPath(source.path).suffix.lower() in {".css", ".scss"}
+            }
+            try:
+                result = team.host.run_task(root, prompt, timeout_s=_HOST_TIMEOUT_S)
+            except (ProviderError, OSError):
+                _restore_others(root, before, set())
+                return "failed"
+            ran = True
+            if not result.ok:
+                _restore_others(root, before, set())
+                return "failed"
+            _restore_others(root, before, allowed_pages)
+        finally:
+            inst_path.unlink(missing_ok=True)
     return "ran" if ran else "not needed"
 
 
@@ -1239,7 +1355,7 @@ def _restore_others(root: Path, before: dict[str, str], allowed: set[str]) -> No
         if path in allowed:
             if source.language == Language.PYTHON:
                 try:
-                    ast.parse(source.text)
+                    parse_python_ast(source.text, source.path)
                 except SyntaxError:
                     if path in before:
                         source.abs_path.write_text(before[path], encoding="utf-8", newline="")

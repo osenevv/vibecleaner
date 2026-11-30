@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -93,6 +94,9 @@ class HostSandbox:
     def __init__(self, root: Path) -> None:
         self.root = Path(root).resolve()
 
+    def for_root(self, root: Path) -> HostSandbox:
+        return HostSandbox(root)
+
     def run(
         self,
         command: Sequence[str],
@@ -125,6 +129,11 @@ class DockerSandbox:
         if reason:
             raise SandboxUnavailable(reason)
         self.root = Path(root).resolve()
+
+    def for_root(self, root: Path) -> DockerSandbox:
+        inst = object.__new__(DockerSandbox)
+        inst.root = Path(root).resolve()
+        return inst
 
     @property
     def image(self) -> str:
@@ -305,9 +314,14 @@ def _kill_container(container: str) -> None:
 
 def _run_subprocess(command: tuple[str, ...], cwd: Path, timeout_s: float, env: Mapping[str, str]) -> ExecResult:
     started = time.perf_counter()
+    argv = list(command)
+    if argv and os.name == "nt":
+        resolved_exe = shutil.which(argv[0], path=env.get("PATH"))
+        if resolved_exe:
+            argv[0] = resolved_exe
     try:
         completed = subprocess.run(
-            list(command),
+            argv,
             cwd=cwd,
             env=dict(env),
             capture_output=True,

@@ -132,6 +132,11 @@ _HOSTS: dict[str, tuple[str, str]] = {
 }
 
 
+def available_hosts() -> tuple[str, ...]:
+    """Return the canonical sorted list of supported VIBECLEANER_HOST names."""
+    return tuple(sorted(_HOSTS))
+
+
 def host_from_name(name: str) -> CliHost:
     pair = _HOSTS.get(name)
     if pair is None:

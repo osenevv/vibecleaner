@@ -27,6 +27,7 @@ from vibecleaner.models import DEFAULT_THRESHOLD
 from vibecleaner.pipeline import run_scan
 from vibecleaner.project_rules import ProjectRulesError
 from vibecleaner.prompt_fix import build_fix_prompt, copy_to_clipboard, run_agent_fix
+from vibecleaner.prose import check_pr_description
 from vibecleaner.reporter import compute_scores, render_terminal, to_json, write_markdown, write_sarif
 from vibecleaner.states import detect_state_bugs, extract_machines, render_states
 from vibecleaner.verify.tamper import check_tamper, snapshot
@@ -106,7 +107,13 @@ def _main(argv: list[str]) -> int:
     if not 1 <= args.max_fix_rounds <= 5:
         print("error: --max-fix-rounds must be between 1 and 5", file=sys.stderr)
         return 2
+    if args.pr_max_words < 50:
+        print("error: --pr-max-words must be at least 50", file=sys.stderr)
+        return 2
     root = Path(args.path).expanduser().resolve()
+    if (args.baseline is not None or args.save_baseline is not None) and args.diff_base:
+        print("error: --baseline / --save-baseline cannot be combined with --diff", file=sys.stderr)
+        return 2
     try:
         result, _ctx = run_scan(
             root,
@@ -119,10 +126,46 @@ def _main(argv: list[str]) -> int:
     except (DecisionAPIError, CollectorError, ProjectRulesError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    pr_findings = []
+    if args.pr_body is not None:
+        pr_path = Path(args.pr_body).expanduser()
+        try:
+            pr_text = pr_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"error: could not read --pr-body {pr_path}: {exc}", file=sys.stderr)
+            return 2
+        resolved_pr = pr_path.resolve()
+        try:
+            pr_label = resolved_pr.relative_to(root).as_posix()
+        except ValueError:
+            pr_label = f"<pr-body>:{pr_path.name}"
+        pr_findings = check_pr_description(pr_text, max_words=args.pr_max_words, source_label=pr_label)
     if args.autofix and not result.judge.errors and fails_on(result.findings, args.fail_on):
         autofix_code, result = _autofix_loop(root, result, args)
         if autofix_code is not None:
             return autofix_code
+    baseline_diff = None
+    if args.baseline is not None:
+        baseline_src = Path(args.baseline) if args.baseline else root / DEFAULT_BASELINE_REL
+        try:
+            baseline_snap = load_baseline(baseline_src)
+        except BaselineError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        baseline_diff = compare_baseline(result, baseline_snap, fail_on=args.fail_on)
+    if args.save_baseline is not None:
+        baseline_dest = Path(args.save_baseline) if args.save_baseline else root / DEFAULT_BASELINE_REL
+        try:
+            saved = save_baseline(result, baseline_dest)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not args.json and not args.prompt:
+            sec_s, slop_s = compute_scores(result.findings)
+            print(f"Saved baseline to {saved} (security={sec_s}, slop={slop_s}, findings={len(result.findings)}).", file=sys.stderr)
+    if pr_findings:
+        result.findings.extend(pr_findings)
+        result.findings.sort(key=lambda finding: (-finding.severity.rank, finding.file, finding.line))
     report_explicit = args.report is not None
     write_report = not args.no_report and (report_explicit or (not args.quiet and not args.prompt))
     try:
@@ -134,25 +177,6 @@ def _main(argv: list[str]) -> int:
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.save_baseline is not None:
-        baseline_dest = Path(args.save_baseline) if args.save_baseline else root / DEFAULT_BASELINE_REL
-        try:
-            saved = save_baseline(result, baseline_dest)
-        except OSError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        if not args.json and not args.prompt:
-            sec_s, slop_s = compute_scores(result.findings)
-            print(f"Saved baseline to {saved} (security={sec_s}, slop={slop_s}, findings={len(result.findings)}).", file=sys.stderr)
-    baseline_diff = None
-    if args.baseline is not None:
-        baseline_src = Path(args.baseline) if args.baseline else root / DEFAULT_BASELINE_REL
-        try:
-            baseline_snap = load_baseline(baseline_src)
-        except BaselineError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        baseline_diff = compare_baseline(result, baseline_snap, fail_on=args.fail_on)
     if args.json:
         payload = to_json(result)
         if baseline_diff is not None:
@@ -164,8 +188,11 @@ def _main(argv: list[str]) -> int:
         if prompt:
             print(prompt)
     else:
-        render_terminal(result, Console(highlight=False, soft_wrap=args.quiet), quiet=args.quiet)
-        if baseline_diff is not None:
+        if args.quiet and baseline_diff is not None and not baseline_diff.regressed and not result.judge.errors and not pr_findings:
+            print("VIBECLEANER: PASS")
+        else:
+            render_terminal(result, Console(highlight=False, soft_wrap=args.quiet), quiet=args.quiet)
+        if baseline_diff is not None and not args.quiet:
             status = "REGRESSED" if baseline_diff.regressed else "OK"
             print(
                 f"Baseline ratchet: {status} "
@@ -181,6 +208,8 @@ def _main(argv: list[str]) -> int:
             print(f"warning: could not copy fix prompt ({info})", file=sys.stderr)
     if result.judge.errors:
         return 2
+    if pr_findings and args.fail_on != "none":
+        return 1
     if baseline_diff is not None:
         return 1 if baseline_diff.regressed else 0
     if fails_on(result.findings, args.fail_on):
@@ -204,6 +233,9 @@ def _autofix_loop(root: Path, result, args: argparse.Namespace):
             return None, current
         tamper = check_tamper(before, root)
         if tamper.verdict is Verdict.REVISE:
+            from vibecleaner.verify.snapshot import restore_snapshot
+
+            restore_snapshot(before, root)
             details = "; ".join(item.summary for item in tamper.evidence)
             print(f"error: --autofix aborted due to test/config tampering: {details}", file=sys.stderr)
             return 2, current
@@ -297,7 +329,20 @@ def _build_parser() -> _Parser:
         const="",
         default=None,
         metavar="PATH",
-        help="ratchet gate: fail only on new findings or score drops vs baseline",
+        help="ratchet gate: fail only on new findings or score regressions vs baseline",
+    )
+    scan.add_argument(
+        "--pr-body",
+        default=None,
+        metavar="PATH",
+        help="audit a pull request description markdown file for AI wall-of-text slop (D6c.pr_prose_slop)",
+    )
+    scan.add_argument(
+        "--pr-max-words",
+        type=int,
+        default=400,
+        metavar="N",
+        help="word limit for --pr-body readability gate (default: 400)",
     )
     states = sub.add_parser("states", help="write state machines and confirmed invalid transitions")
     states.add_argument("path", nargs="?", default=".", help="repository root (default: .)")
@@ -314,6 +359,8 @@ def _build_parser() -> _Parser:
 
 
 def _start(args: argparse.Namespace) -> int:
+    from vibecleaner.fix_contract import ProviderError
+    from vibecleaner.repair.workspace import GitError
     from vibecleaner.run import RunOptions, start
     from vibecleaner.run.loop import exit_code
 
@@ -330,7 +377,7 @@ def _start(args: argparse.Namespace) -> int:
     )
     try:
         result = start(root, options, lambda line: None if args.json else print(line))
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, ProviderError, GitError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.json:

@@ -9,6 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from vibecleaner.flows import FlowsError, load_flows
 from vibecleaner.project_rules import ProjectRulesError, load_project_rules
 from vibecleaner.prompt_fix import resolve_agent_command
 from vibecleaner.verify.sandbox import docker_unreachable_reason
@@ -127,10 +128,20 @@ def _check_providers() -> DoctorCheck:
 
 
 def _check_agents() -> DoctorCheck:
+    from vibecleaner.agents.hosts import available_hosts
+
+    known_hosts = set(available_hosts())
     host = os.environ.get("VIBECLEANER_HOST", "").strip()
     installed = [name for name in _AGENT_NAMES if resolve_agent_command(name) is not None]
     parts: list[str] = []
     if host:
+        if host not in known_hosts:
+            return DoctorCheck(
+                "agents",
+                "warn",
+                f"VIBECLEANER_HOST={host!r} is not a supported host ({', '.join(sorted(known_hosts))})",
+                "Set VIBECLEANER_HOST to claude-code, codex, or antigravity.",
+            )
         parts.append(f"VIBECLEANER_HOST={host}")
     if installed:
         parts.append(f"CLIs: {', '.join(installed)}")
@@ -159,9 +170,18 @@ def _check_repo_config(root: Path) -> DoctorCheck:
             return DoctorCheck("repo-config", "error", f"invalid .vibecleaner/config.json: {exc}")
         if not isinstance(loaded, dict):
             return DoctorCheck("repo-config", "error", ".vibecleaner/config.json must be a JSON object")
+    flows_path = root / ".vibecleaner" / "flows.json"
+    flows_count = 0
+    if flows_path.is_file():
+        try:
+            flows_count = len(load_flows(root))
+        except FlowsError as exc:
+            return DoctorCheck("repo-config", "error", f"invalid .vibecleaner/flows.json: {exc}")
     details = [f"{len(rules.rules)} project rule(s)"]
     if cfg_path.is_file():
         details.append("config.json valid")
+    if flows_path.is_file():
+        details.append(f"{flows_count} flow(s)")
     if (root / ".vibecleanerignore").is_file():
         details.append(".vibecleanerignore present")
     return DoctorCheck("repo-config", "ok", ", ".join(details))

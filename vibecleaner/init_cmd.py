@@ -13,17 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from vibecleaner.agents.local import detect_local_servers
+from vibecleaner.collector import GENERATED_ARTIFACT_FILES
 from vibecleaner.fix_contract import ProviderError
 
 log = logging.getLogger(__name__)
 
-_GITIGNORE_ENTRIES: tuple[str, ...] = (
-    ".vibecleaner_cache.json",
-    "VIBECLEANER_REPORT.md",
-    "VIBECLEANER_DESLOP.md",
-    "VIBECLEANER_PREFLIGHT.md",
-    "VIBECLEANER_STATES.md",
-)
+_GITIGNORE_ENTRIES: tuple[str, ...] = GENERATED_ARTIFACT_FILES
 
 _HOOK_MARKER = "# vibecleaner:managed"
 _PRE_PUSH_HOOK = f"""#!/usr/bin/env bash
@@ -73,8 +68,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install vibecleaner
-      - run: vibecleaner scan . --diff "origin/${{ github.base_ref }}" --mode auto
+      - run: vibecleaner scan . --diff "origin/${BASE_REF}" --mode auto
         env:
+          BASE_REF: ${{ github.base_ref }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 """
 

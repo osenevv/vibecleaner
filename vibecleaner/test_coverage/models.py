@@ -15,6 +15,7 @@ class GapKind(str, Enum):
     MISSING_ERROR_PATHS = "missing_error_paths"
     LOW_LINE_COVERAGE = "low_line_coverage"
     LACKLUSTER_TEST = "lackluster_test"
+    SURVIVING_MUTANT = "surviving_mutant"
 
 
 class TestFramework(str, Enum):
