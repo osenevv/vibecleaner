@@ -230,8 +230,8 @@ _NOINDEX = re.compile(
     r"(?i)(?:robots\s*:\s*\{[^}{]{0,200}index\s*:\s*false|noindex\s*:\s*true|"
     r"content\s*=\s*['\"][^'\"]*noindex)"
 )
-_DISALLOW_ALL = re.compile(r"(?m)^[ \t]*Disallow:[ \t]*/[ \t]*$")
-_ALLOW_ROOT = re.compile(r"(?m)^[ \t]*Allow:[ \t]*/[ \t]*$")
+_DISALLOW_ALL = re.compile(r"(?m)^[ \t]*Disallow:[ \t]*/[ \t\r]*$")
+_ALLOW_ROOT = re.compile(r"(?m)^[ \t]*Allow:[ \t]*/[ \t\r]*$")
 _OG = re.compile(r"(?i)(?:\bopenGraph\b|og:title|og:description|export\s+const\s+metadata\b|<title\b)")
 _NOT_FOUND = re.compile(
     r"(?i)(?:exception_handler\(\s*404\s*\)|status_code\s*=\s*404|notFound\s*\()"

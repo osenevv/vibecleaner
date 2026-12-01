@@ -189,8 +189,12 @@ def test_parse_python_ast_suppresses_syntax_warning_and_keeps_json_quiet_clean(t
 
     tree, warnings_list = parse_python_ast_with_warnings(bad_escape_py.read_text(encoding="utf-8"), "regexes.py")
     assert tree is not None
-    assert len(warnings_list) == 1
-    assert "regexes.py" in str(warnings_list[0].filename)
+    # Invalid escape sequences emit SyntaxWarning in Python 3.12+ (DeprecationWarning in 3.11).
+    if sys.version_info >= (3, 12):
+        assert len(warnings_list) == 1
+        assert "regexes.py" in str(warnings_list[0].filename)
+    else:
+        assert warnings_list == []
 
     for flag in ("--json", "--quiet"):
         proc = subprocess.run(

@@ -40,7 +40,7 @@ def test_preflight_check38_noindex_problem_not_masked_by_stale_brand(tmp_path: P
         encoding="utf-8",
     )
     (tmp_path / "public").mkdir()
-    (tmp_path / "public" / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+    (tmp_path / "public" / "robots.txt").write_bytes(b"User-agent: *\r\nDisallow: /\r\n")
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "Footer.tsx").write_text(
         'export const Footer = () => <a href="mailto:support@oldbrand.ai">Help</a>;\n',
