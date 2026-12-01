@@ -8,6 +8,7 @@ tests; regenerate the file.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from tree_sitter import Node
@@ -83,7 +84,7 @@ def detect_state_bugs(source: SourceFile) -> list[Finding]:
     return _script_bugs(source, root)
 
 
-def render_states(machines: list[Machine], findings: list[Finding]) -> str:
+def render_states(machines: list[Machine], findings: list[Finding], *, mermaid: bool = False) -> str:
     """One markdown file: tables first, then the transitions the code can reach."""
     lines = [
         "# State machines",
@@ -97,7 +98,7 @@ def render_states(machines: list[Machine], findings: list[Finding]) -> str:
         lines.append("")
         return "\n".join(lines)
     for machine in machines:
-        lines.extend(_render_machine(machine))
+        lines.extend(_render_machine(machine, mermaid=mermaid))
     lines.append("## Confirmed invalid transitions")
     lines.append("")
     state_findings = [finding for finding in findings if finding.rule_id.startswith("D8.")]
@@ -116,7 +117,7 @@ def render_states(machines: list[Machine], findings: list[Finding]) -> str:
     return "\n".join(lines)
 
 
-def _render_machine(machine: Machine) -> list[str]:
+def _render_machine(machine: Machine, *, mermaid: bool = False) -> list[str]:
     states = ", ".join(f"`{state}`" for state in machine.states) or "(none named)"
     lines = [
         f"## {machine.name}",
@@ -138,6 +139,34 @@ def _render_machine(machine: Machine) -> list[str]:
     else:
         lines.append("| — | — | — | — |")
     lines.append("")
+    if mermaid and (machine.states or machine.transitions):
+        lines.extend(_render_mermaid_block(machine))
+    return lines
+
+
+def _mermaid_state_id(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw.strip())
+    if not cleaned:
+        return "state_unknown"
+    if cleaned[0].isdigit():
+        return f"s_{cleaned}"
+    return cleaned
+
+
+def _render_mermaid_block(machine: Machine) -> list[str]:
+    lines = ["```mermaid", "stateDiagram-v2"]
+    for state in machine.states:
+        sid = _mermaid_state_id(state)
+        if sid != state:
+            lines.append(f"    state \"{state}\" as {sid}")
+        else:
+            lines.append(f"    {sid}")
+    for edge in machine.transitions:
+        src = _mermaid_state_id(edge.source)
+        dst = _mermaid_state_id(edge.target)
+        label = edge.event.replace(":", " -").replace("\n", " ").strip()
+        lines.append(f"    {src} --> {dst}: {label}")
+    lines.extend(["```", ""])
     return lines
 
 

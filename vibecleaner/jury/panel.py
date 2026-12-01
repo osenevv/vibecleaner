@@ -28,6 +28,12 @@ SPECIALISTS: tuple[tuple[str, str, str], ...] = (
     ("error_handling", "error handling", "Checking error handling"),
     ("abstraction", "leaky abstractions and overcomplication", "Checking for needless complexity"),
 )
+NAMING_SPECIALIST: tuple[str, str, str] = (
+    "naming",
+    "vague or misleading identifier names",
+    "Checking identifier clarity",
+)
+EXTENDED_SPECIALISTS: tuple[tuple[str, str, str], ...] = (*SPECIALISTS, NAMING_SPECIALIST)
 
 DEFAULT_CONCURRENCY = 4
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_]+")

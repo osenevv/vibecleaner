@@ -528,7 +528,7 @@ def _find_cycle_from(graph: dict[str, set[str]], start: str) -> list[str] | None
     return None
 
 
-def _executable_exists(binary: str, search_path: str | None) -> bool:
+def executable_exists(binary: str, search_path: str | None) -> bool:
     if Path(binary).is_file():
         return True
     found = shutil.which(binary, path=search_path) or shutil.which(binary)
@@ -572,7 +572,7 @@ def run_local_gates_detailed(root: Path) -> dict[str, tuple[frozenset[str], str]
                         attempts.append(alt)
         for command in attempts:
             binary = command[0]
-            if not _executable_exists(binary, search_path):
+            if not executable_exists(binary, search_path):
                 continue
             result = sandbox.run(
                 command,
@@ -586,7 +586,7 @@ def run_local_gates_detailed(root: Path) -> dict[str, tuple[frozenset[str], str]
             if not result.timed_out and result.returncode == 127:
                 result = None
                 continue
-            if _missing_tool_module(gate.name, result):
+            if missing_tool_module(gate.name, result):
                 result = None
                 continue
             break
@@ -625,7 +625,7 @@ def run_local_gates(root: Path) -> tuple[str, str] | None:
     return None
 
 
-def _missing_tool_module(gate_name: str, result: ExecResult) -> bool:
+def missing_tool_module(gate_name: str, result: ExecResult) -> bool:
     combined = f"{result.stdout}\n{result.stderr}"
     for mod in (gate_name, "pytest", "mypy", "ruff", "django"):
         if f"No module named {mod}" in combined or f"No module named '{mod}'" in combined:

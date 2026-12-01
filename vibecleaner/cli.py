@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 _KNOWN_COMMANDS = frozenset(
-    {"scan", "start", "fix", "run", "init", "deslop", "preflight", "states", "tests", "doctor", "triage", "flows", "rule", "version"}
+    {"scan", "start", "fix", "run", "init", "deslop", "preflight", "states", "tests", "doctor", "triage", "flows", "rule", "gate", "explain", "version"}
 )
 _START_ALIASES = frozenset({"start", "run"})
 
@@ -347,6 +347,7 @@ def _build_parser() -> _Parser:
     states = sub.add_parser("states", help="write state machines and confirmed invalid transitions")
     states.add_argument("path", nargs="?", default=".", help="repository root (default: .)")
     states.add_argument("--out", default=None, metavar="PATH", help="markdown path (default: <root>/VIBECLEANER_STATES.md)")
+    states.add_argument("--mermaid", action="store_true", help="include Mermaid stateDiagram-v2 blocks")
     states.add_argument(
         "--fail-on",
         choices=("critical", "high", "medium", "low", "none"),
@@ -411,7 +412,7 @@ def _states(args: argparse.Namespace) -> int:
     findings = [finding for source in ctx.files for finding in detect_state_bugs(source)]
     destination = Path(args.out) if args.out else root / "VIBECLEANER_STATES.md"
     try:
-        destination.write_text(render_states(machines, findings), encoding="utf-8")
+        destination.write_text(render_states(machines, findings, mermaid=args.mermaid), encoding="utf-8")
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

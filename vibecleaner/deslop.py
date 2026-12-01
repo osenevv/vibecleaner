@@ -19,6 +19,7 @@ from pathlib import PurePosixPath
 
 from tree_sitter import Node
 
+from vibecleaner.deep_modules import detect_deep_module_smells, detect_duplicate_types
 from vibecleaner.models import Finding, Language, SourceFile
 from vibecleaner.ts_parse import (
     callee_name,
@@ -39,8 +40,13 @@ __all__ = [
     "slop_score",
 ]
 
-# Cleanup lanes. ``types`` is a lane with no detector yet.
+# Cleanup lanes.
 DESLOP_CONCERNS: dict[str, str] = {
+    "D9.duplicate_type": "types",
+    "D9.long_function": "dedupe",
+    "D9.single_use_helper": "dedupe",
+    "D9.shallow_module": "dedupe",
+    "D9.redundant_internal_check": "defensive-code",
     "D9.weak_type": "weak-types",
     "D9.debug_leftover": "ai-slop",
     "D9.larp_comment": "ai-slop",
@@ -274,13 +280,15 @@ def detect_deslop(
     findings.extend(_legacy_hits([source], cross_file_only=False))
     findings.extend(_pointless_catches(source, root))
     findings.extend(_unused_private(source, root, all_text, cross_refs))
+    findings.extend(detect_deep_module_smells(source, root, all_text=all_text, cross_refs=cross_refs))
     return _dedupe(findings)
 
 
 def detect_repo_deslop(files: list[SourceFile]) -> list[Finding]:
-    """Cross-file duplicates, import cycles, and legacy siblings in the same directory."""
+    """Cross-file duplicates, import cycles, duplicate types, and legacy siblings in the same directory."""
     findings = _duplicate_functions(files)
     findings.extend(_circular_imports(files))
+    findings.extend(detect_duplicate_types(files))
     findings.extend(_legacy_hits(files, cross_file_only=True))
     return _dedupe(findings)
 

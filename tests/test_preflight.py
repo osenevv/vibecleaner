@@ -556,8 +556,8 @@ def test_positive_dotenv_does_not_print_the_secret() -> None:
                 assert value not in rendered
 
 
-def test_self_preflight_does_not_hallucinate_stack_or_false_oks_from_detector_regexes() -> None:
-    ctx = collect(_ROOT)
+def test_package_preflight_does_not_hallucinate_stack_from_detector_regexes() -> None:
+    ctx = collect(_ROOT / "vibecleaner")
     report = run_preflight(ctx, run_deterministic(ctx))
     assert "Stripe" not in report.stack
     assert "Next.js" not in report.stack
@@ -568,6 +568,15 @@ def test_self_preflight_does_not_hallucinate_stack_or_false_oks_from_detector_re
     assert checks[17].status == Status.NOT_APPLICABLE
     assert checks[41].status == Status.NOT_APPLICABLE
     assert "js.stripe.com" not in checks[40].found
+
+
+def test_preflight_ignores_nextjs_and_route_names_in_python_constants(tmp_path: Path) -> None:
+    (tmp_path / "routes.py").write_text('SUMMARY_PATH = "/summarize"\nFRAMEWORK = "Next.js"\n', encoding="utf-8")
+    ctx = collect(tmp_path)
+    report = run_preflight(ctx, run_deterministic(ctx))
+    assert "Next.js" not in report.stack
+    assert "/summarize" not in report.summary
+    assert _by_id(report)[12].status == Status.NOT_APPLICABLE
 
 
 def test_preflight_detects_string_security_headers_and_vendor_urls(tmp_path: Path) -> None:

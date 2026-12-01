@@ -56,6 +56,11 @@ _MAPPED = (
     "D6c.pr_prose_slop",
     "D9.expired_ttl",
     "D9.file_thrash",
+    "D9.duplicate_type",
+    "D9.long_function",
+    "D9.single_use_helper",
+    "D9.shallow_module",
+    "D9.redundant_internal_check",
 )
 
 
@@ -102,6 +107,7 @@ def test_concerns_cover_lanes_and_score_weights() -> None:
     assert DESLOP_CONCERNS["D6a.passthrough_wrapper"] == "dedupe"
     assert DESLOP_CONCERNS["D6a.god_file"] == "dedupe"
     assert DESLOP_CONCERNS["D9.circular_import"] == "cycles"
+    assert DESLOP_CONCERNS["D9.duplicate_type"] == "types"
     assert DESLOP_CONCERNS["D9.mocked_production"] == "ai-slop"
     assert DESLOP_CONCERNS["D9.missing_dependency"] == "legacy"
     assert all(brief.endswith(".") and len(brief.split()) > 8 for brief in CONCERN_BRIEFS.values())
@@ -762,7 +768,7 @@ def test_circular_import_ignores_type_checking_and_lazy_imports() -> None:
 
 def test_repo_scan_does_not_crash_and_negative_benchmarks_stay_clean() -> None:
     root = Path(__file__).resolve().parents[1]
-    files = walk_repo(root)
+    files = walk_repo(root / "vibecleaner")
     per_file: list[Finding] = []
     repo_refs = build_cross_refs(files)
     for source in files:

@@ -141,6 +141,7 @@ _AUTO_FIXABLE_RULES = frozenset(
         "D9.larp_comment",
         "D9.pointless_catch",
         "D9.unused_private",
+        "D9.single_use_helper",
         "D9.duplicate_function",
         "D9.legacy_fallback",
         "D9.prompt_leak",

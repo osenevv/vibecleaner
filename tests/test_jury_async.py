@@ -70,7 +70,7 @@ class _TimeoutAndProbeProvider:
         del prompt, json_mode
         if "concurrency and races" in system:
             # Block until timeout fires (released in test finally block).
-            self._release.wait(timeout=5.0)
+            self._release.wait(timeout=0.35)
             return json.dumps({"findings": []})
         self.completed_titles.append(system)
         if "edge cases" in system:
@@ -150,7 +150,7 @@ class _BlockingHost:
         del instructions, timeout_s
         self.scratch_dirs.append(worktree)
         self._started.set()
-        self._release.wait(timeout=5.0)
+        self._release.wait(timeout=0.35)
         if self._write_answer is not None and worktree.is_dir():
             (worktree / "answer.json").write_text(self._write_answer, encoding="utf-8")
         return ExecResult(("host",), 0, "", "", 0.01)
@@ -208,7 +208,7 @@ def test_single_specialist_timeout_does_not_hang_other_three(tmp_path: Path) -> 
     provider = _TimeoutAndProbeProvider(release)
     ctx = _ctx(tmp_path, Team(host=None, providers=(provider,)))
     try:
-        result = run_panel(ctx, {"app.py": frozenset({1, 2})}, timeout_s=0.15)
+        result = run_panel(ctx, {"app.py": frozenset({1, 2})}, timeout_s=0.05)
     finally:
         release.set()
 
@@ -263,7 +263,7 @@ def test_host_judge_complete_async_cleans_scratch_on_cancel_and_timeout() -> Non
 
     try:
         with pytest.raises(ProviderError, match="timed out"):
-            asyncio.run(judge_to.complete_async("sys", "prompt", timeout_s=0.1))
+            asyncio.run(judge_to.complete_async("sys", "prompt", timeout_s=0.05))
     finally:
         release_to.set()
 

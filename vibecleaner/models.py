@@ -261,6 +261,26 @@ RULES: dict[str, RuleSpec] = {
             "Replace the auto-generated wall of text with a concise human summary explaining why the change exists, key risks, and how it was verified.",
         ),
         RuleSpec(
+            "D9.duplicate_type", "D9", "Duplicated type alias, interface, or data-shape declaration", Category.SLOP, Severity.MEDIUM, 1,
+            "Merge identical type aliases, interfaces, TypedDicts, or dataclasses into one shared declaration.",
+        ),
+        RuleSpec(
+            "D9.long_function", "D9", "Overlong or deeply nested function", Category.SLOP, Severity.LOW, 1,
+            "Split long or deeply nested functions using Extract Function so each helper has a single responsibility.",
+        ),
+        RuleSpec(
+            "D9.single_use_helper", "D9", "Trivial single-use private helper", Category.SLOP, Severity.LOW, 1,
+            "Inline one-off single-expression helpers directly at their single call site instead of fragmenting linear logic.",
+        ),
+        RuleSpec(
+            "D9.shallow_module", "D9", "Shallow pass-through module with minimal abstraction", Category.SLOP, Severity.LOW, 1,
+            "Deepen the module or merge trivial pass-through wrappers into the owning module so interfaces stay smaller than implementations.",
+        ),
+        RuleSpec(
+            "D9.redundant_internal_check", "D9", "Redundant runtime type check on statically typed internal helper", Category.SLOP, Severity.LOW, 1,
+            "Validate untrusted data once at entry boundaries and trust static primitive types inside internal helpers.",
+        ),
+        RuleSpec(
             "D3.missing_auth", "D3", "Missing authentication on mutating route", Category.SECURITY, Severity.CRITICAL, 2,
             "Require an authenticated session (route dependency, middleware matcher, or explicit session check) before the mutation.",
             question=(

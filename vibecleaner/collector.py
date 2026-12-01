@@ -62,6 +62,7 @@ GENERATED_ARTIFACT_FILES: tuple[str, ...] = (
     "VIBECLEANER_PREFLIGHT.md",
     "VIBECLEANER_TESTS.md",
     "VIBECLEANER_TRIAGE.md",
+    "VIBECLEANER_EXPLAIN.md",
     "VIBECLEANER_RUN.md",
     ".vibecleaner_cache.json",
     ".vibecleaner_cache.json.lock",

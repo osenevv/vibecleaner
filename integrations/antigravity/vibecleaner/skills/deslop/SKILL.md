@@ -31,7 +31,7 @@ Spawn one narrow subagent per lane that has findings. For a lane with no finding
 | Lane | Brief to give the subagent |
 | --- | --- |
 | dedupe | Keep one copy where merging reduces complexity (identical bodies, pass-through wrappers). Split a god file only when each extracted module preserves what callers already see. |
-| types | Merge type aliases and interfaces that describe the same shape. Do not widen or narrow the values they accept. This lane has no detector yet. |
+| types | Merge type aliases, interfaces, TypedDicts, and dataclasses (`D9.duplicate_type`) that describe the same shape. Do not widen or narrow the values they accept. |
 | dead-code | Delete unused code after confirming no references (private helpers the detector named; knip or vulture for the rest). Leave exports, decorators, and dunder entry points. |
 | cycles | Untangle circular imports. Move the shared symbol to a module both sides import, or invert the dependency, without changing which module runs first. |
 | weak-types | Remove `any`, `as any`, `as unknown as`, a bare type-ignore, and a whole-annotation `Any`. Replace each one with the real type you researched. Keep narrowed `unknown`: `catch (e: unknown)`, `Record<string, unknown>`, and `T extends unknown`. Leave nested `dict[str, Any]` and any other value the checker already accepts. |

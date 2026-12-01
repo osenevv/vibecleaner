@@ -7,12 +7,14 @@ A high-risk file is left untouched.
 from __future__ import annotations
 
 import ast
-from collections import deque
+import copy
+from collections import Counter, deque
 import re
 from pathlib import Path, PurePosixPath
 
 from vibecleaner.behavior import behavior_holds
 from vibecleaner.collector import collect
+from vibecleaner.deep_modules import py_is_simple_one_liner
 from vibecleaner.deslop import _is_test_path, _is_vendor_path
 from vibecleaner.models import Language
 from vibecleaner.repo_health import canonical_module, module_exports, resolve_from_module
@@ -104,6 +106,7 @@ def _once(root: Path, skip_rules: frozenset[str]) -> dict[str, tuple[str, tuple[
     origins: dict[str, tuple[str, tuple[str, ...]]] = {}
     for repair in (
         _passthroughs,
+        _inline_single_use_helpers,
         _duplicates,
         _illegal_states,
         _boundary,
@@ -1421,3 +1424,164 @@ def _drop_imported_name(text: str, module: str, name: str) -> str:
         return match.group(0).split(" import ")[0] + f" import {', '.join(names)}"
 
     return pattern.sub(replace, text, count=1)
+
+
+def _inline_single_use_helpers(
+    root: Path,
+    files: dict[str, str],
+    skip_rules: frozenset[str],
+) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """Deterministically inline trivial single-use private Python helpers at their lone call site."""
+    if "D9.single_use_helper" in skip_rules:
+        return {}
+    all_py = {**_all_python(root), **files}
+    ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    per_file_tokens: dict[str, set[str]] = {}
+    token_freq: Counter[str] = Counter()
+    for p, src in all_py.items():
+        toks = set(ident_re.findall(src))
+        per_file_tokens[p] = toks
+        token_freq.update(toks)
+
+    origins: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for path in list(files):
+        text = files.get(path)
+        if not text:
+            continue
+        updated = _inline_helpers_in_file(path, text, per_file_tokens, token_freq)
+        if updated != text:
+            applied = _commit(root, {path: text}, {path: updated}, "D9.single_use_helper", skip_rules, files=files)
+            if applied:
+                _merge_origins(origins, applied)
+    return origins
+
+
+def _inline_helpers_in_file(
+    path: str,
+    text: str,
+    per_file_tokens: dict[str, set[str]],
+    token_freq: Counter[str],
+) -> str:
+    current = text
+    own_tokens = per_file_tokens.get(path, set())
+    for _ in range(16):
+        tree = _parsed(current, path)
+        if not isinstance(tree, ast.Module):
+            break
+        if _file_exports_star(tree):
+            break
+        applied_one = False
+        name_counts = _ast_name_counts(tree)
+        calls_by_name = _ast_calls_by_name(tree)
+        for fn in tree.body:
+            if not isinstance(fn, ast.FunctionDef) or fn.decorator_list:
+                continue
+            name = fn.name
+            if not name.startswith("_") or (name.startswith("__") and name.endswith("__")):
+                continue
+            if token_freq.get(name, 0) > (1 if name in own_tokens else 0):
+                continue
+            if not py_is_simple_one_liner(fn):
+                continue
+            if name_counts.get(name, 0) != 1 or len(calls_by_name.get(name, [])) != 1:
+                continue
+            call = calls_by_name[name][0]
+            if not _can_inline_call(fn, call):
+                continue
+            replacement = _render_inlined_expr(fn, call)
+            if replacement is None:
+                continue
+            candidate = _replace_ast_span(current, call, replacement)
+            if candidate == current:
+                continue
+            candidate = _delete_function(candidate, name)
+            if _parsed(candidate, path) is None:
+                continue
+            current = candidate
+            applied_one = True
+            break
+        if not applied_one:
+            break
+    return current
+
+
+def _file_exports_star(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id == "__all__":
+                return True
+    return False
+
+
+def _ast_name_counts(tree: ast.Module) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            counts[node.id] += 1
+        elif isinstance(node, ast.Attribute):
+            counts[node.attr] += 1
+    return counts
+
+
+def _ast_calls_by_name(tree: ast.Module) -> dict[str, list[ast.Call]]:
+    grouped: dict[str, list[ast.Call]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            grouped.setdefault(node.func.id, []).append(node)
+    return grouped
+
+
+def _can_inline_call(fn: ast.FunctionDef, call: ast.Call) -> bool:
+    if fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg or fn.args.defaults:
+        return False
+    if call.keywords or len(call.args) != len(fn.args.args):
+        return False
+    return all(_is_simple_arg(arg) for arg in call.args)
+
+
+def _is_simple_arg(node: ast.expr) -> bool:
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _is_simple_arg(node.value)
+    return False
+
+
+def _render_inlined_expr(fn: ast.FunctionDef, call: ast.Call) -> str | None:
+    stmts = [s for s in fn.body if not _docstring(s)]
+    if len(stmts) != 1 or not isinstance(stmts[0], ast.Return) or stmts[0].value is None:
+        return None
+    mapping = {arg.arg: arg_expr for arg, arg_expr in zip(fn.args.args, call.args)}
+    copied = copy.deepcopy(stmts[0].value)
+
+    class Subst(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Load) and node.id in mapping:
+                return copy.deepcopy(mapping[node.id])
+            return node
+
+    replaced = ast.fix_missing_locations(Subst().visit(copied))
+    rendered = ast.unparse(replaced)
+    if isinstance(replaced, (ast.Name, ast.Constant, ast.Attribute, ast.Call, ast.Subscript)):
+        return rendered
+    return f"({rendered})"
+
+
+def _replace_ast_span(text: str, node: ast.AST, replacement: str) -> str:
+    lineno = getattr(node, "lineno", None)
+    end_lineno = getattr(node, "end_lineno", None)
+    col = getattr(node, "col_offset", None)
+    end_col = getattr(node, "end_col_offset", None)
+    if None in (lineno, end_lineno, col, end_col):
+        return text
+    raw = text.encode("utf-8")
+    lines = raw.splitlines(keepends=True)
+    if end_lineno > len(lines):
+        return text
+    offsets = [0]
+    for ln in lines:
+        offsets.append(offsets[-1] + len(ln))
+    start_b = offsets[lineno - 1] + col
+    end_b = offsets[end_lineno - 1] + end_col
+    return (raw[:start_b] + replacement.encode("utf-8") + raw[end_b:]).decode("utf-8")
+

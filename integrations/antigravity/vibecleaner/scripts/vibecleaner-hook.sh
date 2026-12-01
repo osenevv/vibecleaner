@@ -27,9 +27,9 @@ py() {
 
 event="${1:-stop}"
 case "$event" in
-  stop | post-tool) ;;
+  stop | post-tool | pre-commit) ;;
   *)
-    echo "usage: vibecleaner-hook.sh [stop|post-tool]" >&2
+    echo "usage: vibecleaner-hook.sh [stop|post-tool|pre-commit]" >&2
     printf '%s\n' '{}'
     exit 0
     ;;
@@ -106,19 +106,91 @@ json.dump({"decision": "continue", "reason": text}, sys.stdout)
 sys.stdout.write("\n")'
 }
 
+emit_deny_reason() {
+  REASON="$1" py -c 'import json, os, sys
+text = os.environ.get("REASON", "")
+if len(text) > 8000:
+    text = text[:8000] + "\n…[truncated]"
+json.dump({"decision": "deny", "reason": text}, sys.stdout)
+sys.stdout.write("\n")'
+}
+
 if ! command -v vibecleaner >/dev/null 2>&1; then
-  cat >&2 <<'EOF'
+  if [ "$event" = "pre-commit" ] && [ -x "./.venv/bin/vibecleaner" ]; then
+    :
+  else
+    cat >&2 <<'EOF'
 VibeCleaner hook: `vibecleaner` is not on PATH.
 Install the CLI and restart the agent so this hook can see it:
   pip install vibecleaner
 From a checkout of this repository:
   pip install -e .
 EOF
-  if [ "$event" = "post-tool" ]; then
-    printf '%s\n' '{}'
-  else
-    printf '%s\n' '{"decision": "continue", "reason": "VibeCleaner blocked completion: vibecleaner CLI is not on PATH. Install it (pip install -e .) before completing the task."}'
+    if [ "$event" = "post-tool" ]; then
+      printf '%s\n' '{}'
+    elif [ "$event" = "pre-commit" ]; then
+      emit_deny_reason "VibeCleaner blocked git commit: vibecleaner CLI is not on PATH. Install it before committing."
+    else
+      printf '%s\n' '{"decision": "continue", "reason": "VibeCleaner blocked completion: vibecleaner CLI is not on PATH. Install it (pip install -e .) before completing the task."}'
+    fi
+    exit 0
   fi
+fi
+
+if [ "$event" = "pre-commit" ]; then
+  commit_check="$(
+    py - "$payload_file" <<'PY' || true
+import json, re, sys
+from pathlib import Path
+
+try:
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8") or "{}")
+except Exception:
+    data = {}
+cmd = ""
+if isinstance(data, dict):
+    tool = data.get("toolCall")
+    if isinstance(tool, dict):
+        args = tool.get("args")
+        if isinstance(args, dict) and isinstance(args.get("CommandLine"), str):
+            cmd = args["CommandLine"]
+    if not cmd and isinstance(data.get("tool_input"), dict):
+        val = data["tool_input"].get("command")
+        if isinstance(val, str):
+            cmd = val
+if not re.search(r"\bgit\b(?:[^;&|\n]*?)\bcommit\b", cmd):
+    print("skip")
+elif re.search(r"(?:--no-verify\b|(?:^|\s)-n(?:\s|$))", cmd):
+    print("noverify")
+else:
+    print("check")
+PY
+  )"
+  if [ "$commit_check" = "skip" ]; then
+    printf '%s\n' '{}'
+    exit 0
+  fi
+  if [ "$commit_check" = "noverify" ]; then
+    emit_deny_reason "VibeCleaner blocked git commit: --no-verify is forbidden because it bypasses pre-commit test gates."
+    exit 0
+  fi
+  vc_bin="vibecleaner"
+  if ! command -v vibecleaner >/dev/null 2>&1 && [ -x "./.venv/bin/vibecleaner" ]; then
+    vc_bin="./.venv/bin/vibecleaner"
+  fi
+  set +e
+  gate_out="$(COLUMNS=1000 LINES=40 NO_COLOR=1 "$vc_bin" gate . --staged --quiet 2>"$err_file")"
+  gate_code=$?
+  set -e
+  if [ "$gate_code" -ne 0 ]; then
+    err_text="$(cat "$err_file" 2>/dev/null || true)"
+    detail="${gate_out:-${err_text:-vibecleaner gate failed with exit ${gate_code}}}"
+    emit_deny_reason "VibeCleaner blocked git commit because tests or static checks failed. Fix all failures before committing.
+
+${detail}"
+    exit 0
+  fi
+  printf '%s\n' '{}'
   exit 0
 fi
 

@@ -10,15 +10,19 @@ from pathlib import Path
 from vibecleaner.churn import detect_file_thrash
 from vibecleaner.cleanup import FixReport, fix_tree, revert_rule
 from vibecleaner.collector import CollectorError, collect
+from vibecleaner.commit_gate import render_commit_gate_text, run_commit_gate
+from vibecleaner.decision_judge import DecisionAPIError
 from vibecleaner.deslop import CONCERN_BRIEFS, DESLOP_CONCERNS, slop_score
 from vibecleaner.deterministic import run_deterministic
 from vibecleaner.doctor import render_doctor_text, run_doctor
-from vibecleaner.fix_contract import Verdict
+from vibecleaner.explain import build_explain_prompt, build_explain_report, render_explain_markdown
+from vibecleaner.fix_contract import SandboxUnavailable, Verdict
 from vibecleaner.flows import FlowsError, load_flows, run_flows
 from vibecleaner.init_cmd import render_init_summary, run_init
 from vibecleaner.models import PROJECT_RULE_PREFIX, Category, Finding, Severity
 from vibecleaner.preflight import Status, preflight_to_json, render_preflight_markdown, run_preflight
-from vibecleaner.prompt_fix import copy_to_clipboard, run_agent_fix
+from vibecleaner.presets import PRESET_NAMES, apply_presets
+from vibecleaner.prompt_fix import build_deslop_prompt, copy_to_clipboard, run_agent_fix
 from vibecleaner.project_rules import (
     DEFAULT_DESLOP_LANE,
     DESLOP_LANES,
@@ -54,6 +58,13 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     init.add_argument("--cursor", action="store_true", help="install .cursor/rules/vibecleaner.mdc")
     init.add_argument("--claude", action="store_true", help="install .claude/rules/vibecleaner.md")
     init.add_argument("--ci", action="store_true", help="install .github/workflows/vibecleaner.yml")
+    init.add_argument(
+        "--preset",
+        action="append",
+        choices=PRESET_NAMES,
+        default=None,
+        help="install starter project rules into .vibecleaner/rules.json",
+    )
     init.add_argument("--force", action="store_true", help="overwrite existing managed hooks or rule files")
     init.add_argument("--json", action="store_true", help="print JSON to stdout and nothing else")
 
@@ -69,6 +80,7 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     deslop.add_argument("--diff", dest="diff_base", default=None, metavar="BASE", help="only files changed since BASE")
     deslop.add_argument("--out", default=None, metavar="PATH", help="default: <root>/VIBECLEANER_DESLOP.md")
     deslop.add_argument("--no-report", action="store_true", help="do not write VIBECLEANER_DESLOP.md")
+    deslop.add_argument("--prompt", action="store_true", help="print a targeted smell-named cleanup prompt")
     deslop.add_argument("--json", action="store_true", help="print JSON to stdout and nothing else")
     deslop.add_argument(
         "--fail-on",
@@ -155,6 +167,33 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     listing = actions.add_parser("list", help="list project rules and how many lines each flags")
     listing.add_argument("--path", default=".")
 
+    preset = actions.add_parser("add-preset", help="install starter rules for react, nextjs, or fastapi")
+    preset.add_argument("preset", choices=PRESET_NAMES)
+    preset.add_argument("--path", default=".")
+
+    _add_gate_and_explain_subcommands(sub)
+
+
+def _add_gate_and_explain_subcommands(sub: argparse._SubParsersAction) -> None:
+    gate = sub.add_parser("gate", help="block commit unless static checks and full test suite pass")
+    gate.add_argument("path", nargs="?", default=".", help="repository root (default: .)")
+    gate.add_argument("--staged", action="store_true", help="scope static scan to diff against HEAD")
+    gate.add_argument("--tests-only", action="store_true", help="skip static scan and run full project test/lint gates")
+    gate.add_argument("--require-tests", action="store_true", help="fail closed if a code repo has no detected test suite")
+    gate.add_argument("--fail-on", choices=_FAIL_CHOICES, default="high", help="lowest static severity that fails (default: high)")
+    gate.add_argument("--sandbox", choices=("host", "docker"), default="host", help="where to run test gates (default: host)")
+    gate.add_argument("--quiet", action="store_true", help="print concise pass/fail status")
+    gate.add_argument("--json", action="store_true", help="print JSON to stdout and nothing else")
+
+    explain = sub.add_parser("explain", help="line-by-line review checklist and edge-case audit")
+    explain.add_argument("path", nargs="?", default=".", help="repository root (default: .)")
+    explain.add_argument("--diff", dest="diff_base", default=None, metavar="BASE", help="audit functions changed since BASE")
+    explain.add_argument("--file", dest="files", action="append", default=None, metavar="FILE", help="specific file(s) to explain")
+    explain.add_argument("--out", default=None, metavar="PATH", help="default: <root>/VIBECLEANER_EXPLAIN.md")
+    explain.add_argument("--no-report", action="store_true", help="do not write VIBECLEANER_EXPLAIN.md")
+    explain.add_argument("--prompt", action="store_true", help="print only the line-by-line & edge-case audit prompt")
+    explain.add_argument("--json", action="store_true", help="print JSON to stdout and nothing else")
+
 
 def run_subcommand(args: argparse.Namespace) -> int | None:
     """Return an exit code for a command handled here, or None."""
@@ -168,6 +207,8 @@ def run_subcommand(args: argparse.Namespace) -> int | None:
         "triage": _triage,
         "flows": _flows,
         "rule": _rule,
+        "gate": _gate,
+        "explain": _explain,
     }
     handler = handlers.get(args.command)
     return handler(args) if handler is not None else None
@@ -182,9 +223,10 @@ def _init(args: argparse.Namespace) -> int:
             cursor=args.cursor,
             claude=args.claude,
             ci=args.ci,
+            presets=args.preset or (),
             force=args.force,
         )
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, ProjectRulesError) as exc:
         return _error(exc)
     if args.json:
         json.dump(report.to_dict(), sys.stdout, indent=2)
@@ -285,6 +327,14 @@ def _deslop(args: argparse.Namespace) -> int:
         }
         json.dump(payload, sys.stdout, indent=2)
         sys.stdout.write("\n")
+    elif getattr(args, "prompt", False):
+        if args.out:
+            destination = Path(args.out)
+            try:
+                destination.write_text(_deslop_markdown(lanes, score, len(ctx.files), args.diff_base), encoding="utf-8")
+            except OSError as exc:
+                return _error(exc)
+        print(build_deslop_prompt(lanes))
     else:
         busy = sum(1 for items in lanes.values() if items)
         if getattr(args, "no_report", False):
@@ -422,9 +472,18 @@ def _rule(args: argparse.Namespace) -> int:
             return _rule_list(root)
         if args.rule_command == "add-pattern":
             return _rule_add_pattern(root, args)
+        if args.rule_command == "add-preset":
+            return _rule_add_preset(root, args)
         return _rule_add_boundary(root, args)
     except (ProjectRulesError, CollectorError) as exc:
         return _error(exc)
+
+
+def _rule_add_preset(root: Path, args: argparse.Namespace) -> int:
+    outcomes = apply_presets(root, [args.preset])
+    for rule_id, status in outcomes:
+        print(f"P.{rule_id}: {status}")
+    return 0
 
 
 def _rule_list(root: Path) -> int:
@@ -746,3 +805,52 @@ def _flows(args: argparse.Namespace) -> int:
             print(f"[{tag}] {item.name} ({item.kind}, {item.duration_s:.2f}s): {item.detail}")
         print(f"Flows: {report.passed}/{len(report.results)} passed")
     return 0 if report.ok else 1
+
+
+def _gate(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser().resolve()
+    try:
+        report = run_commit_gate(
+            root,
+            staged=args.staged,
+            tests_only=args.tests_only,
+            require_tests=args.require_tests,
+            fail_on=args.fail_on,
+            sandbox_mode=args.sandbox,
+        )
+    except (CollectorError, ProjectRulesError, SandboxUnavailable, DecisionAPIError, OSError) as exc:
+        return _error(exc)
+    if args.json:
+        json.dump(report.to_dict(), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        print(render_commit_gate_text(report, quiet=args.quiet))
+    return report.exit_code
+
+
+def _explain(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser().resolve()
+    try:
+        report = build_explain_report(root, diff_base=args.diff_base, files=args.files)
+    except (CollectorError, ProjectRulesError, OSError) as exc:
+        return _error(exc)
+    write_report = not args.no_report and not args.json and not args.prompt
+    destination: Path | None = None
+    if write_report or args.out:
+        destination = Path(args.out) if args.out else root / "VIBECLEANER_EXPLAIN.md"
+        try:
+            destination.write_text(render_explain_markdown(report), encoding="utf-8")
+        except OSError as exc:
+            return _error(exc)
+    if args.json:
+        json.dump(report.to_dict(), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    elif args.prompt:
+        print(build_explain_prompt(report))
+    else:
+        dest_note = f" (wrote {destination})" if destination is not None else ""
+        print(
+            f"Explain: {len(report.functions)} function(s) across {len(report.files)} file(s), "
+            f"{len(report.deletion_candidates)} deletion candidate(s), review tier {report.review_tier}{dest_note}"
+        )
+    return 0

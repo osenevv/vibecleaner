@@ -171,7 +171,14 @@ def _check(ctx: FixContext, team: Team) -> RunResult:
     summary = "Every check that ran passed, and nothing changed."
     if applied:
         summary = "Every check that ran passed. The interface instruction ran."
-    return RunResult(RunOutcome.READY, summary)
+    ready = RunResult(RunOutcome.READY, summary)
+    _write_evidence_bundle(
+        ctx.root,
+        ready,
+        gates_notes=tuple(n.summary for n in gates.notes),
+        runtime_notes=tuple(n.summary for n in runtime.notes),
+    )
+    return ready
 
 
 def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str) -> RunResult:
@@ -222,7 +229,7 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
                 progress=ctx.progress,
             )
             re_static = run_static(wt_ctx, ScanLedger())
-            re_gates = run_gates(wt_ctx, worktree)
+            re_gates = run_gates(wt_ctx, worktree, full_suite=True)
             re_runtime = runtime_check(wt_ctx, worktree)
             re_flows = _run_flow_gate(worktree, wt_sandbox)
             failed_checks = [
@@ -244,6 +251,14 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
                 seen_states.add(sig)
                 current_failure = _combine_failures(failure, still)
                 continue
+            if re_gates.verdict is Verdict.ESCALATE:
+                _cleanup_branch(ctx.root, worktree, branch)
+                return RunResult(
+                    RunOutcome.NEEDS_YOU,
+                    "Refused to commit because no test suite ran in the fixer worktree.",
+                    evidence=re_gates.notes,
+                    questions=("Configure a test command in .vibecleaner/config.json, then run vibecleaner start again.",),
+                )
             verdict = run_panel(wt_ctx, changed_lines(worktree, base_sha))
             if verdict.verdict is Verdict.REVISE:
                 _cleanup_branch(ctx.root, worktree, branch)
@@ -256,13 +271,20 @@ def _attempt_fix(ctx: FixContext, team: Team, failure: CheckResult, summary: str
                 return _blocked(current_failure, team, summary)
             remove_worktree(ctx.root, worktree)
             _remove_temp_parent(worktree)
-            return RunResult(
+            fixed = RunResult(
                 RunOutcome.FIXED,
                 f"Fixed on {branch} ({sha[:8]}).",
                 branch=branch,
                 commits=(sha,),
                 evidence=failure.evidence,
             )
+            _write_evidence_bundle(
+                ctx.root,
+                fixed,
+                gates_notes=tuple(n.summary for n in re_gates.notes),
+                runtime_notes=tuple(n.summary for n in re_runtime.notes),
+            )
+            return fixed
         except Exception:
             _cleanup_branch(ctx.root, worktree, branch)
             raise
@@ -382,5 +404,50 @@ def _write_report(root: Path, result: RunResult) -> None:
     path = root / "VIBECLEANER_RUN.md"
     try:
         path.write_text("\n".join(lines), encoding="utf-8")
+    except OSError:
+        return
+
+
+def _write_evidence_bundle(
+    root: Path,
+    result: RunResult,
+    *,
+    gates_notes: tuple[str, ...] = (),
+    runtime_notes: tuple[str, ...] = (),
+) -> None:
+    """Write a non-intrusive verification evidence bundle under ``.vibecleaner/evidence/``."""
+    from vibecleaner.collector import collect
+    from vibecleaner.states import extract_machines, render_states
+
+    bundle_dir = root / ".vibecleaner" / "evidence"
+    try:
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "# VibeCleaner Verification Evidence",
+            "",
+            f"- **Outcome:** `{result.outcome.value}`",
+            f"- **Summary:** {result.summary}",
+        ]
+        if result.branch:
+            lines.append(f"- **Branch:** `{result.branch}`")
+        if result.commits:
+            lines.append(f"- **Commits:** {', '.join(f'`{sha[:8]}`' for sha in result.commits)}")
+        lines.append("")
+        if gates_notes:
+            lines.append("## Test & Lint Gates")
+            lines.extend(f"- {note}" for note in gates_notes)
+            lines.append("")
+        if runtime_notes:
+            lines.append("## Runtime Probe")
+            lines.extend(f"- {note}" for note in runtime_notes)
+            lines.append("")
+        machines = extract_machines(collect(root).files)
+        if machines:
+            states_path = bundle_dir / "states.md"
+            states_path.write_text(render_states(machines, [], mermaid=True), encoding="utf-8")
+            lines.append("## State Diagrams")
+            lines.append("- Generated Mermaid state diagrams in `.vibecleaner/evidence/states.md`.")
+            lines.append("")
+        (bundle_dir / "SUMMARY.md").write_text("\n".join(lines), encoding="utf-8")
     except OSError:
         return

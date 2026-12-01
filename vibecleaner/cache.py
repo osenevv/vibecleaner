@@ -268,7 +268,7 @@ def _validated_scores(scores: object) -> dict[str, float] | None:
     for rule_id in LAYER2_RULE_IDS:
         if rule_id not in scores:
             return None
-        number = _unit_interval(scores[rule_id])
+        number = _closed_range(scores[rule_id], 1.0)
         if number is None:
             return None
         out[rule_id] = number
@@ -290,10 +290,6 @@ def _closed_range(value: object, upper: float) -> float | None:
     if number is None or not 0.0 <= number <= upper:
         return None
     return number
-
-
-def _unit_interval(value: object) -> float | None:
-    return _closed_range(value, 1.0)
 
 
 def _bounded_risk(value: object) -> float | None:

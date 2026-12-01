@@ -162,7 +162,52 @@ def build_fix_prompt(result: ScanResult, *, fail_on: str = "high") -> str:
             "Rules:",
             "- Fix the root cause in application code. Do not disable VibeCleaner checks, lower thresholds, or suppress findings.",
             "- Use real implementations in tests instead of test doubles; add or update a regression test for each behavior fix.",
+            "- Consolidate any duplicated logic tied to a finding into one shared implementation instead of patching copies separately.",
+            "- Validate untrusted data once at entry points; inline trivial one-off helpers; avoid unnecessary try/catch.",
+            "- Preserve public APIs and behavior; confirm all project tests pass (`vibecleaner gate .`) before committing.",
             "- When finished, run `vibecleaner` and confirm it passes with exit code 0.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+_LANE_SMELL_HEADERS: tuple[tuple[str, str, str], ...] = (
+    ("dedupe", "Extract Function / Merge Duplicates / Deepen Modules", "Split long functions (`D9.long_function`), merge identical bodies (`D9.duplicate_function`), inline trivial single-use helpers (`D9.single_use_helper`), and deepen shallow modules (`D9.shallow_module`)."),
+    ("types", "Consolidate Types", "Merge duplicated interfaces, type aliases, TypedDicts, and dataclasses (`D9.duplicate_type`) into one shared declaration."),
+    ("weak-types", "Replace Weak Types", "Replace `any`, `as any`, `as unknown as`, bare `# type: ignore`, and illegal string states with exact types."),
+    ("defensive-code", "Strip Redundant Try/Catch & Internal Checks", "Validate untrusted inputs once at entry boundaries, remove rethrow/swallow-only catches and redundant internal `isinstance`/`typeof` guards, and fix D8 retry/lock bugs."),
+    ("dead-code", "Delete Dead Code", "Remove unreferenced private helpers and dead symbols."),
+    ("cycles", "Break Import Cycles & Layering Violations", "Invert dependencies or extract shared symbols inward so cycles disappear."),
+    ("legacy", "Remove Legacy & Fallback Copies", "Delete `_old`/`_legacy`/`_v1` siblings, expired TTL shims, and stale copies."),
+    ("ai-slop", "Remove AI Slop & Naming/Comment Clutter", "Remove debug leftovers, narrating comments, and stubbed fallbacks; rename unclear identifiers so names state what they mean."),
+)
+
+
+def build_deslop_prompt(lanes: dict[str, list[Finding]]) -> str:
+    """Build a targeted smell-named cleanup prompt from active deslop lanes."""
+    active = [(lane, title, desc, lanes.get(lane, [])) for lane, title, desc in _LANE_SMELL_HEADERS if lanes.get(lane)]
+    lines = [
+        "Clean up this repository using fewer, deeper modules and smaller interfaces.",
+        "",
+    ]
+    if not active:
+        lines.append("No automated slop hits were found; check for vague identifier names and rename any unclear symbols.")
+    else:
+        for _lane, title, desc, items in active:
+            lines.append(f"## {title} ({len(items)})")
+            lines.append(desc)
+            for item in items[:15]:
+                lines.append(f"- {item.file}:{item.line} [{item.rule_id}] {redact_secrets(item.message)}")
+            if len(items) > 15:
+                lines.append(f"- ... and {len(items) - 15} more")
+            lines.append("")
+    lines.extend(
+        [
+            "Refactor rules:",
+            "- List every planned change and a short equivalence note (same inputs, outputs, errors, side effects, order) before editing.",
+            "- Validate data once at entry points, inline one-off helpers, prefer error propagation over try/catch, and keep public function names intact.",
+            "- Rename unclear identifiers (`data`, `result`, `temp`, `handleData`) to state their exact domain meaning.",
+            "- Preserve behavior and run `vibecleaner gate .` to confirm all tests are green before committing.",
         ]
     )
     return "\n".join(lines)

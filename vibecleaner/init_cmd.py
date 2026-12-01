@@ -9,18 +9,34 @@ import os
 import shutil
 import stat
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from vibecleaner.agents.local import detect_local_servers
 from vibecleaner.collector import GENERATED_ARTIFACT_FILES
 from vibecleaner.fix_contract import ProviderError
+from vibecleaner.presets import apply_presets
 
 log = logging.getLogger(__name__)
 
 _GITIGNORE_ENTRIES: tuple[str, ...] = GENERATED_ARTIFACT_FILES
 
 _HOOK_MARKER = "# vibecleaner:managed"
+_PRE_COMMIT_HOOK = f"""#!/usr/bin/env bash
+{_HOOK_MARKER}
+set -euo pipefail
+VC=""
+if command -v vibecleaner >/dev/null 2>&1; then
+  VC="vibecleaner"
+elif [ -x "./.venv/bin/vibecleaner" ]; then
+  VC="./.venv/bin/vibecleaner"
+else
+  echo "vibecleaner: CLI not found on PATH or ./.venv/bin/vibecleaner; blocking commit (fail closed)" >&2
+  exit 1
+fi
+"$VC" gate . --staged --quiet
+"""
 _PRE_PUSH_HOOK = f"""#!/usr/bin/env bash
 {_HOOK_MARKER}
 set -euo pipefail
@@ -37,6 +53,7 @@ Before finishing a task or opening a PR, run `vibecleaner` in the repository roo
 
 - Fix every `CRITICAL` and `HIGH` security finding before shipping.
 - Do not suppress findings or weaken checks to make the gate pass.
+- Never run `git commit` before all tests are green: run `vibecleaner gate .` (and never bypass hooks with `--no-verify`).
 - When a human corrects a recurring mistake, record it with `vibecleaner rule add-pattern` or `vibecleaner rule add-boundary`.
 """
 
@@ -108,6 +125,7 @@ def run_init(
     claude: bool = False,
     codex: bool = False,
     ci: bool = False,
+    presets: Sequence[str] = (),
     force: bool = False,
 ) -> InitReport:
     """Configure a repository for VibeCleaner without overwriting user files."""
@@ -119,7 +137,24 @@ def run_init(
     actions.append(_ensure_gitignore(resolved))
 
     if install_hook:
-        actions.append(_ensure_pre_push_hook(resolved, force=force))
+        actions.append(
+            _ensure_git_hook(
+                resolved,
+                "pre-commit",
+                _PRE_COMMIT_HOOK,
+                "runs `vibecleaner gate . --staged --quiet` (static scan + full test suite) before commit",
+                force=force,
+            )
+        )
+        actions.append(
+            _ensure_git_hook(
+                resolved,
+                "pre-push",
+                _PRE_PUSH_HOOK,
+                "runs Layer 1 scan (--mode off --quiet) before push",
+                force=force,
+            )
+        )
 
     if cursor or (resolved / ".cursor").is_dir():
         actions.append(
@@ -178,6 +213,18 @@ def run_init(
             )
         )
 
+    if presets:
+        preset_outcomes = apply_presets(resolved, presets)
+        added = sum(1 for _rid, st in preset_outcomes if st == "added")
+        status = "created" if added else "up_to_date"
+        actions.append(
+            InitAction(
+                ".vibecleaner/rules.json",
+                status,
+                f"applied preset(s) {', '.join(presets)} ({added} added, {len(preset_outcomes) - added} already present)",
+            )
+        )
+
     live_key = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
     return InitReport(root=resolved, actions=actions, live_key_present=live_key)
 
@@ -217,34 +264,42 @@ def _git_hooks_dir(root: Path) -> Path | None:
     return raw if raw.is_absolute() else (root / raw).resolve()
 
 
-def _ensure_pre_push_hook(root: Path, *, force: bool) -> InitAction:
+def _ensure_git_hook(
+    root: Path,
+    hook_name: str,
+    script: str,
+    detail: str,
+    *,
+    force: bool,
+) -> InitAction:
+    target = f".git/hooks/{hook_name}"
     hooks_dir = _git_hooks_dir(root)
     if hooks_dir is None:
-        return InitAction(".git/hooks/pre-push", "skipped", "not a git repository")
-    hook_path = hooks_dir / "pre-push"
+        return InitAction(target, "skipped", "not a git repository")
+    hook_path = hooks_dir / hook_name
     try:
         if hook_path.is_file():
             current = hook_path.read_text(encoding="utf-8", errors="replace")
-            if _HOOK_MARKER in current and not force:
-                return InitAction(".git/hooks/pre-push", "up_to_date", "managed pre-push hook already installed")
+            if _HOOK_MARKER in current and current == script and not force:
+                return InitAction(target, "up_to_date", f"managed {hook_name} hook already installed")
             if _HOOK_MARKER not in current and not force:
                 return InitAction(
-                    ".git/hooks/pre-push",
+                    target,
                     "skipped",
-                    "existing pre-push hook found (re-run with --force to replace)",
+                    f"existing {hook_name} hook found (re-run with --force to replace)",
                 )
         hooks_dir.mkdir(parents=True, exist_ok=True)
         existed = hook_path.is_file()
-        hook_path.write_text(_PRE_PUSH_HOOK, encoding="utf-8")
+        hook_path.write_text(script, encoding="utf-8")
         hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     except OSError as exc:
         if not _write_denied(exc):
             raise
-        return InitAction(".git/hooks/pre-push", "skipped", "not permitted to write the pre-push hook")
+        return InitAction(target, "skipped", f"not permitted to write the {hook_name} hook")
     return InitAction(
-        ".git/hooks/pre-push",
+        target,
         "updated" if existed else "created",
-        "runs Layer 1 scan (--mode off --quiet) before push",
+        detail,
     )
 
 

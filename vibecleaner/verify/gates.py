@@ -44,6 +44,20 @@ _PYTEST = Gate(
     "python",
     (("pytest", "-q", "-x"), ("py.test", "-q")),
 )
+_PYTEST_FULL = Gate(
+    "pytest",
+    EvidenceKind.TEST_FAILURE,
+    ("python", "-m", "pytest", "-q"),
+    "python",
+    (("pytest", "-q"), ("py.test", "-q")),
+)
+_UNITTEST = Gate(
+    "unittest",
+    EvidenceKind.TEST_FAILURE,
+    ("python", "-m", "unittest", "discover", "-q"),
+    "python",
+    (("python3", "-m", "unittest", "discover", "-q"),),
+)
 _DJANGO = Gate(
     "django",
     EvidenceKind.TEST_FAILURE,
@@ -74,13 +88,13 @@ _MAKE_RULE = re.compile(r"^([^\s:#][^:#]*?)\s*:(?!=)")
 _RSPEC = re.compile(r"\brspec\b", re.IGNORECASE)
 
 
-def detect_gates(root: Path) -> list[Gate]:
+def detect_gates(root: Path, *, full_suite: bool = False) -> list[Gate]:
     root = Path(root)
     if not root.is_dir():
         return []
     overrides = _config_gates(root)
     overridden = {gate.kind for gate in overrides}
-    detected = [gate for gate in _language_gates(root) if gate.kind not in overridden]
+    detected = [gate for gate in _language_gates(root, full_suite=full_suite) if gate.kind not in overridden]
     if not any(gate.kind is EvidenceKind.TEST_FAILURE for gate in (*overrides, *detected)):
         makefile = _make_test_gate(root)
         if makefile is not None:
@@ -88,9 +102,15 @@ def detect_gates(root: Path) -> list[Gate]:
     return [*overrides, *detected]
 
 
-def run_gates(ctx: FixContext, cwd: Path, gates: list[Gate] | None = None) -> CheckResult:
+def run_gates(
+    ctx: FixContext,
+    cwd: Path,
+    gates: list[Gate] | None = None,
+    *,
+    full_suite: bool = False,
+) -> CheckResult:
     root = _resolve_cwd(ctx.root, cwd)
-    chosen = detect_gates(root) if gates is None else list(gates)
+    chosen = detect_gates(root, full_suite=full_suite) if gates is None else list(gates)
     if not chosen:
         if has_code(root):
             note = Evidence(
@@ -203,7 +223,7 @@ def tool_env(sandbox_name: str, root: Path) -> dict[str, str]:
     return {"PATH": sep.join([*prefixes, base]) if base else sep.join(prefixes)}
 
 
-def _python_gates(root: Path) -> list[Gate]:
+def _python_gates(root: Path, *, full_suite: bool = False) -> list[Gate]:
     names = _python_dependency_names(root)
     text = read_text(root / "pyproject.toml") or ""
     data = load_toml(text) if text else {}
@@ -217,10 +237,22 @@ def _python_gates(root: Path) -> list[Gate]:
     if _wants_pyright(root, names, data):
         gates.append(_PYRIGHT)
     if _wants_pytest(root, names, data, ini):
-        gates.append(_PYTEST)
+        gates.append(_PYTEST_FULL if full_suite else _PYTEST)
     elif "django" in names and (root / "manage.py").is_file():
         gates.append(_DJANGO)
+    elif _has_unittest_files(root):
+        gates.append(_UNITTEST)
     return gates
+
+
+def _has_unittest_files(root: Path) -> bool:
+    if (root / "tests").is_dir():
+        return True
+    for rel, _path in iter_files(root):
+        name = Path(rel).name
+        if name.startswith("test_") and name.endswith(".py"):
+            return True
+    return False
 
 
 def _js_gates(root: Path) -> list[Gate]:
@@ -309,6 +341,9 @@ def _js_test_gate(
         return _with_language(_VITEST, language)
     if has_jest:
         return _with_language(_JEST, language)
+    test_script = script_map.get("test")
+    if isinstance(test_script, str) and test_script.strip() and "no test specified" not in test_script.lower():
+        return Gate("npm-test", EvidenceKind.TEST_FAILURE, ("npm", "test"), language, (("pnpm", "test"), ("yarn", "test")))
     return None
 
 
@@ -472,8 +507,8 @@ def _resolve_cwd(root: Path, cwd: Path) -> Path:
     return path.resolve()
 
 
-def _language_gates(root: Path) -> list[Gate]:
-    gates = _python_gates(root)
+def _language_gates(root: Path, *, full_suite: bool = False) -> list[Gate]:
+    gates = _python_gates(root, full_suite=full_suite)
     gates.extend(_js_gates(root))
     if any(gate.kind is EvidenceKind.TEST_FAILURE for gate in gates):
         return gates
