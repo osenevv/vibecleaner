@@ -115,28 +115,6 @@ json.dump({"decision": "deny", "reason": text}, sys.stdout)
 sys.stdout.write("\n")'
 }
 
-if ! command -v vibecleaner >/dev/null 2>&1; then
-  if [ "$event" = "pre-commit" ] && [ -x "./.venv/bin/vibecleaner" ]; then
-    :
-  else
-    cat >&2 <<'EOF'
-VibeCleaner hook: `vibecleaner` is not on PATH.
-Install the CLI and restart the agent so this hook can see it:
-  pip install vibecleaner
-From a checkout of this repository:
-  pip install -e .
-EOF
-    if [ "$event" = "post-tool" ]; then
-      printf '%s\n' '{}'
-    elif [ "$event" = "pre-commit" ]; then
-      emit_deny_reason "VibeCleaner blocked git commit: vibecleaner CLI is not on PATH. Install it before committing."
-    else
-      printf '%s\n' '{"decision": "continue", "reason": "VibeCleaner blocked completion: vibecleaner CLI is not on PATH. Install it (pip install -e .) before completing the task."}'
-    fi
-    exit 0
-  fi
-fi
-
 if [ "$event" = "pre-commit" ]; then
   commit_check="$(
     py - "$payload_file" <<'PY' || true
@@ -175,8 +153,13 @@ PY
     exit 0
   fi
   vc_bin="vibecleaner"
-  if ! command -v vibecleaner >/dev/null 2>&1 && [ -x "./.venv/bin/vibecleaner" ]; then
-    vc_bin="./.venv/bin/vibecleaner"
+  if ! command -v vibecleaner >/dev/null 2>&1; then
+    if [ -x "./.venv/bin/vibecleaner" ]; then
+      vc_bin="./.venv/bin/vibecleaner"
+    else
+      emit_deny_reason "VibeCleaner blocked git commit: vibecleaner CLI is not on PATH. Install it before committing."
+      exit 0
+    fi
   fi
   set +e
   gate_out="$(COLUMNS=1000 LINES=40 NO_COLOR=1 "$vc_bin" gate . --staged --quiet 2>"$err_file")"
@@ -191,6 +174,22 @@ ${detail}"
     exit 0
   fi
   printf '%s\n' '{}'
+  exit 0
+fi
+
+if ! command -v vibecleaner >/dev/null 2>&1; then
+  cat >&2 <<'EOF'
+VibeCleaner hook: `vibecleaner` is not on PATH.
+Install the CLI and restart the agent so this hook can see it:
+  pip install vibecleaner
+From a checkout of this repository:
+  pip install -e .
+EOF
+  if [ "$event" = "post-tool" ]; then
+    printf '%s\n' '{}'
+  else
+    printf '%s\n' '{"decision": "continue", "reason": "VibeCleaner blocked completion: vibecleaner CLI is not on PATH. Install it (pip install -e .) before completing the task."}'
+  fi
   exit 0
 fi
 

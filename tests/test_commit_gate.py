@@ -57,19 +57,38 @@ def _install_real_vibecleaner_bin(bin_dir: Path) -> None:
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _install_tool(bin_dir: Path, name: str, source: str) -> None:
+    if os.name == "nt":
+        wrapper = bin_dir / name
+        if not wrapper.exists():
+            target = Path(source).as_posix()
+            wrapper.write_text(f'#!/bin/sh\nexec "{target}" "$@"\n', encoding="utf-8", newline="\n")
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return
+    dst = bin_dir / name
+    if not dst.exists():
+        dst.symlink_to(source)
+
+
 def _tool_bin(bin_dir: Path) -> None:
     python = shutil.which("python3") or shutil.which("python")
     assert python is not None
     for name in ("git", "mktemp", "rm", "cat", "tr", "dirname"):
         src = shutil.which(name)
         assert src is not None
-        dst = bin_dir / name
-        if not dst.exists():
-            dst.symlink_to(src)
+        _install_tool(bin_dir, name, src)
     for name in ("python3", "python"):
-        dst = bin_dir / name
-        if not dst.exists():
-            dst.symlink_to(python)
+        _install_tool(bin_dir, name, python)
+
+
+def _fake_vibecleaner(bin_dir: Path, *, code: int, stdout: str = "") -> None:
+    script = bin_dir / "vibecleaner"
+    script.write_text(
+        f'#!/bin/sh\nprintf "%s" {stdout!r}\nexit {code}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def test_gate_passes_and_blocks_on_test_or_static_failure(
@@ -239,7 +258,7 @@ def test_agent_pre_commit_hooks_block_untested_commits_and_noverify(
     bash = find_bash()
 
     # Non-commit command passes through immediately.
-    install_path_command(bin_dir, "vibecleaner", "raise SystemExit(1)")
+    _fake_vibecleaner(bin_dir, code=1)
     non_commit = subprocess.run(
         [bash, str(hook_path), "pre-commit"],
         cwd=repo,
@@ -253,7 +272,7 @@ def test_agent_pre_commit_hooks_block_untested_commits_and_noverify(
     assert non_commit.stdout.strip() == "{}"
 
     # --no-verify is always blocked even if gate would pass.
-    install_path_command(bin_dir, "vibecleaner", "print('VIBECLEANER GATE: PASS')")
+    _fake_vibecleaner(bin_dir, code=0, stdout="VIBECLEANER GATE: PASS\n")
     noverify = subprocess.run(
         [bash, str(hook_path), "pre-commit"],
         cwd=repo,
@@ -267,7 +286,7 @@ def test_agent_pre_commit_hooks_block_untested_commits_and_noverify(
     assert json.loads(noverify.stdout)["decision"] == expected_decision
 
     # Failing gate blocks git commit.
-    install_path_command(bin_dir, "vibecleaner", "print('FAILED test_one'); raise SystemExit(1)")
+    _fake_vibecleaner(bin_dir, code=1, stdout="FAILED test_one\n")
     blocked = subprocess.run(
         [bash, str(hook_path), "pre-commit"],
         cwd=repo,
@@ -281,7 +300,7 @@ def test_agent_pre_commit_hooks_block_untested_commits_and_noverify(
     assert json.loads(blocked.stdout)["decision"] == expected_decision
 
     # Passing gate allows git commit.
-    install_path_command(bin_dir, "vibecleaner", "print('VIBECLEANER GATE: PASS')")
+    _fake_vibecleaner(bin_dir, code=0, stdout="VIBECLEANER GATE: PASS\n")
     allowed = subprocess.run(
         [bash, str(hook_path), "pre-commit"],
         cwd=repo,
